@@ -110,17 +110,17 @@ jobs:
             local count=0
             for p in "$@"; do
               [ -f "$p" ] || { echo "::error::patch nao encontrado: $p"; exit 1; }
-              git -C "$TREE/$dir" apply --check "$p" || { echo "::error::falha no check do patch: $p"; exit 1; }
-              git -C "$TREE/$dir" apply "$p" || { echo "::error::falha ao aplicar: $p"; exit 1; }
+              git -C "$dir" apply --check "$p" || { echo "::error::falha no check do patch: $p"; exit 1; }
+              git -C "$dir" apply "$p" || { echo "::error::falha ao aplicar: $p"; exit 1; }
               count=$((count + 1))
             done
-            echo "-- $dir: $count patch(es) aplicado(s)"
+            echo "-- ${dir#$TREE/}: $count patch(es) aplicado(s)"
           }
           shopt -s nullglob
-          apply_series bootable/recovery "$DT"/patches/bootable_recovery/*.patch
-          apply_series vendor/recovery   "$DT"/patches/vendor_recovery/*.patch
-          apply_series external/zlib     "$DT"/patches/external_zlib/*.patch
-          apply_series .                 "$DT"/patches/device_xiaomi_sapphire/*.patch
+          apply_series "$TREE/bootable/recovery" "$DT"/patches/bootable_recovery/*.patch
+          apply_series "$TREE/vendor/recovery"   "$DT"/patches/vendor_recovery/*.patch
+          apply_series "$TREE/external/zlib"     "$DT"/patches/external_zlib/*.patch
+          apply_series "$DT"                     "$DT"/patches/device_xiaomi_sapphire/*.patch
 
       - name: Compilar recovery
         # sem -e: o envsetup do Android retorna erro em comandos inofensivos
