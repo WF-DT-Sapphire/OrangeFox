@@ -4,6 +4,9 @@ name: Build OrangeFox R12.0 (sapphire) — Free Runner
 # 4 vCPU / 16 GB RAM / 14 GB livres + limpeza de ~30-40 GB.
 # Limite máximo do GitHub Actions: 6 h por job.
 on:
+  # Todo início de mês: dia 1 às 03:00 UTC (00:00 de Brasília)
+  schedule:
+    - cron: '0 3 1 * *'
   workflow_dispatch:
     inputs:
       build_jobs:
@@ -101,7 +104,7 @@ jobs:
             "$HOME/fox_12.1/device/xiaomi/sapphire"
 
       - name: Aplicar patches sapphire-perf (Allenbv) + fstab
-        if: ${{ inputs.apply_perf_patches }}
+        if: ${{ github.event_name == 'schedule' || inputs.apply_perf_patches }}
         run: |
           TREE="$HOME/fox_12.1"
           DT="$TREE/device/xiaomi/sapphire"
@@ -140,7 +143,7 @@ jobs:
           export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1
           export LC_ALL=C
           lunch twrp_sapphire-eng || exit 1
-          mka -j${{ inputs.build_jobs }} adbd recoveryimage || exit 1
+          mka -j${{ inputs.build_jobs || '4' }} adbd recoveryimage || exit 1
           ccache -s
           df -h /
 
@@ -153,7 +156,7 @@ jobs:
           echo "::error::${msg//$'\n'/'%0A'}"
 
       - name: Auditar ramdisk, tema Black e patches
-        if: ${{ inputs.apply_perf_patches }}
+        if: ${{ github.event_name == 'schedule' || inputs.apply_perf_patches }}
         run: |
           O="$HOME/fox_12.1/out/target/product/sapphire"
           R="$O/recovery/root"
