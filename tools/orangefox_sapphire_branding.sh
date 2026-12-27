@@ -5,9 +5,10 @@
 # Invoked by vendor/recovery/OrangeFox_vendor.sh through
 # FOX_LOCAL_CALLBACK_SCRIPT (exported in device/xiaomi/sapphire/vendorsetup.sh):
 #   --first-call <ramdisk> : install community credits in /twres/credits.txt
+#                            and set the default theme to Black
 #   --last-call  <zipdir>  : add CREDITS.txt to the ZIP before it is signed.
 #
-# The installer's TARGET_DEVICE="sapphire" / TARGET_DEVICE_ALT="sapphiren"
+# The installer's TARGET_DEVICE="sapphire" / TARGET_DEVICE_ALS="sapphiren"
 # come natively from the twrp_sapphire product (FOX_DEVICE=sapphire) and
 # vendorsetup.sh (TARGET_DEVICE_ALT="sapphiren").
 #
@@ -23,22 +24,30 @@ fi
 
 DEVICE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CREDITS="$DEVICE_DIR/prebuilt/credits.txt"
-
-if [ ! -f "$CREDITS" ]; then
-    echo "-- [sapphire] WARNING: $CREDITS not found" >&2
-    exit 0
-fi
+BLACK_STYLE="$DEVICE_DIR/prebuilt/themes/style.xml"
 
 case "$MODE" in
     --first-call)
         if [ -d "$TARGET_DIR/twres" ]; then
-            cp -f "$CREDITS" "$TARGET_DIR/twres/credits.txt"
-            echo "-- [sapphire] Installed community credits in /twres/credits.txt"
+            if [ -f "$CREDITS" ]; then
+                cp -f "$CREDITS" "$TARGET_DIR/twres/credits.txt"
+                echo "-- [sapphire] Installed community credits in /twres/credits.txt"
+            else
+                echo "-- [sapphire] WARNING: $CREDITS not found" >&2
+            fi
+            if [ -d "$TARGET_DIR/twres/themes" ] && [ -f "$BLACK_STYLE" ]; then
+                cp -f "$BLACK_STYLE" "$TARGET_DIR/twres/themes/style.xml"
+                echo "-- [sapphire] Default theme set to Black (/twres/themes/style.xml)"
+            fi
         fi
         ;;
     --last-call)
-        cp -f "$CREDITS" "$TARGET_DIR/CREDITS.txt"
-        echo "-- [sapphire] Added CREDITS.txt to the ZIP root"
+        if [ -f "$CREDITS" ]; then
+            cp -f "$CREDITS" "$TARGET_DIR/CREDITS.txt"
+            echo "-- [sapphire] Added CREDITS.txt to the ZIP root"
+        else
+            echo "-- [sapphire] WARNING: $CREDITS not found" >&2
+        fi
         ;;
     *)
         echo "unknown mode: $MODE" >&2
