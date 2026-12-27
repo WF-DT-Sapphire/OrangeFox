@@ -97,12 +97,15 @@ jobs:
             "$HOME/fox_12.1/device/xiaomi/sapphire"
 
       - name: Compilar recovery
+        # sem -e: o envsetup do Android retorna erro em comandos inofensivos
+        shell: bash {0}
         env:
           JAVA_HOME: /usr/lib/jvm/java-11-openjdk-amd64
           USE_CCACHE: '1'
           CCACHE_EXEC: /usr/bin/ccache
         run: |
-          cd "$HOME/fox_12.1"
+          exec > >(tee "$GITHUB_WORKSPACE/build.log") 2>&1
+          cd "$HOME/fox_12.1" || exit 1
           ccache -M 3G
           # Workaround conhecido do Soong em runners GitHub (sem unshare)
           sed -i 's/return sandboxConfig.working/return false/g' build/soong/ui/build/sandbox_linux.go || true
@@ -110,10 +113,18 @@ jobs:
           export ALLOW_MISSING_DEPENDENCIES=true
           export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1
           export LC_ALL=C
-          lunch twrp_sapphire-eng
-          mka -j${{ inputs.build_jobs }} adbd recoveryimage
+          lunch twrp_sapphire-eng || exit 1
+          mka -j${{ inputs.build_jobs }} adbd recoveryimage || exit 1
           ccache -s
           df -h /
+
+      - name: Mostrar erro da compilação
+        if: failure()
+        run: |
+          [ -f build.log ] || exit 0
+          msg=$( { grep -m8 -A8 -E 'FAILED:|error:|ninja: |Error [0-9]' build.log | head -50; echo ...; tail -25 build.log; } )
+          msg=${msg//'%'/'%25'}
+          echo "::error::${msg//$'\n'/'%0A'}"
 
       - name: Preparar saídas e SHA-256
         id: out
