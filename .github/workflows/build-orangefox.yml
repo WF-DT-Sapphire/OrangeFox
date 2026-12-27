@@ -32,7 +32,7 @@ jobs:
       - name: Limpar pacotes pré-instalados do runner (libera ~30-40 GB)
         uses: rokibhasansagar/slimhub_actions@main
         with:
-          retain: 'nodejs_npm'
+          retain: 'nodejs_npm,toolcache_node'
         continue-on-error: true
 
       - name: Limpeza extra de disco
@@ -42,21 +42,15 @@ jobs:
           docker system prune -af 2>/dev/null || true
           df -h /
 
-      - name: Swap em zram (não consome disco)
+      - name: Aumentar swap para 16 GB
         run: |
-          if swapon --show | grep -q zram; then
-            echo "zram já está ativo"
-          elif sudo modprobe zram num_devices=1; then
-            echo lz4 | sudo tee /sys/block/zram0/comp_algorithm >/dev/null
-            echo 16G | sudo tee /sys/block/zram0/disksize >/dev/null
-            sudo mkswap /sys/block/zram0 >/dev/null
-            sudo swapon /sys/block/zram0
-          else
-            sudo fallocate -l 12G /swapfile
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile >/dev/null
-            sudo swapon /swapfile
-          fi
+          # O runner já tem /swapfile ativo, por isso precisa desativar antes de redimensionar
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null
+          sudo swapon /swapfile
           free -h
 
       - name: Dependências de build + Python 2.7 + OpenJDK 11 + repo
