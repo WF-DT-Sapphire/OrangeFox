@@ -1,0 +1,600 @@
+From 313a1bb2f3be5274e08b6fcdc2817bba6de86b5d Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 11/19] backup: self-test compressed archives while they are
+ written
+
+The .sha2 of a compressed backup is computed on the .gz, so it cannot
+detect a compressor that emits a corrupt deflate stream (see the
+external/zlib fill_window fix): such a backup verified fine and failed
+halfway through the restore.
+
+With fox_verify_archives=1 (default) each compressed archive is read back
+right after pigz writes it: full gunzip (CRC-32/ISIZE trailer), CRC-32 of
+the tar stream handed to pigz compared with the decompressed stream, and
+a walk over every tar header to the end-of-archive marker with libtar.
+The backup fails if anything does not match. Verify_Archive() is shared
+with the pre-restore check. Settings: twrp set fox_verify_archives 0|1|2.
+---
+ data.cpp    |   3 +
+ tarWrite.c  |  28 +++-
+ tarWrite.h  |   3 +
+ twrpTar.cpp | 403 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ twrpTar.hpp |  16 +++
+ variables.h |   7 +
+ 6 files changed, 458 insertions(+), 2 deletions(-)
+
+diff --git a/data.cpp b/data.cpp
+index 25b883e7..aaf4b25f 100755
+--- a/data.cpp
++++ b/data.cpp
+@@ -1251,6 +1251,9 @@ void DataManager::SetDefaultValues()
+   mPersist.SetValue(TW_RM_RF_VAR, "0");
+   mPersist.SetValue(TW_SKIP_DIGEST_CHECK_VAR, "0");
+   mPersist.SetValue(TW_SKIP_DIGEST_GENERATE_VAR, "0");
++  mPersist.SetValue(FOX_VERIFY_ARCHIVES_VAR, "1");
++  mPersist.SetValue(FOX_BACKUP_MANIFEST_VAR, "1");
++  mPersist.SetValue(FOX_RESTORE_ATOMIC_VAR, "0");
+   mPersist.SetValue(TW_SDEXT_SIZE, "0");
+   mPersist.SetValue(TW_SWAP_SIZE, "0");
+   mPersist.SetValue(TW_SDPART_FILE_SYSTEM, "ext3");
+diff --git a/tarWrite.c b/tarWrite.c
+index 8cc0a2aa..c46acf4c 100644
+--- a/tarWrite.c
++++ b/tarWrite.c
+@@ -22,6 +22,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <openssl/sha.h>
++#include <zlib.h>
+ #include "libtar/libtar.h"
+ #include "twcommon.h"
+ 
+@@ -172,6 +173,29 @@ void init_libtar_no_buffer(int pipe_fd) {
+ }
+ 
+ ssize_t write_libtar_no_buffer(int fd, const void *buffer, size_t size) {
+-	write(prog_pipe, &progress_size, sizeof(progress_size));
+-	return write(fd, buffer, size);
++	report_progress((unsigned long long)(size));
++	if (write_fully(fd, buffer, size) != 0)
++		return -1;
++	if (stream_crc_active) {
++		stream_crc = crc32(stream_crc, (const Bytef *) buffer, size);
++		stream_size += size;
++	}
++	return size;
++}
++
++/* CRC-32 of the tar stream handed to pigz, to compare with what the
++   compressed archive holds once it is written */
++void tar_stream_crc_begin(void) {
++	stream_crc = crc32(0L, Z_NULL, 0);
++	stream_size = 0;
++	stream_crc_active = 1;
++}
++
++int tar_stream_crc_end(unsigned long *crc, unsigned long long *size) {
++	if (!stream_crc_active)
++		return -1;
++	stream_crc_active = 0;
++	*crc = stream_crc;
++	*size = stream_size;
++	return 0;
+ }
+diff --git a/tarWrite.h b/tarWrite.h
+index 11cc3ed5..232459b3 100644
+--- a/tarWrite.h
++++ b/tarWrite.h
+@@ -28,6 +28,9 @@ void flush_libtar_buffer(int fd);
+ void tar_digest_begin(void);
+ int tar_digest_end(char *hex, size_t hex_size);
+ 
++void tar_stream_crc_begin(void);
++int tar_stream_crc_end(unsigned long *crc, unsigned long long *size);
++
+ void init_libtar_no_buffer(int pipe_fd);
+ writefunc_t write_libtar_no_buffer(int fd, const void *buffer, size_t size);
+ 
+diff --git a/twrpTar.cpp b/twrpTar.cpp
+index ef066c98..328d53fe 100755
+--- a/twrpTar.cpp
++++ b/twrpTar.cpp
+@@ -57,7 +57,11 @@ extern "C" {
+ #include "data.hpp"
+ #include "infomanager.hpp"
+ #include "set_metadata.h"
++#ifndef TW_NO_SHA2_LIBRARY
++#include "twrpDigest/twrpSHA.hpp"
++#endif
+ #endif //ndef BUILD_TWRPTAR_MAIN
++#include "twrpDigest/twrpDigest.hpp"
+ 
+ #ifdef TW_INCLUDE_FBE
+ #ifdef USE_FSCRYPT
+@@ -75,6 +79,7 @@ using namespace std;
+ 
+ twrpTar::twrpTar(void) {
+ 	inline_digest = false;
++	archive_selftest = false;
+ 	use_encryption = 0;
+ 	userdata_encryption = 0;
+ 	use_compression = 0;
+@@ -1003,6 +1008,396 @@ void* twrpTar::extractMulti(void *cookie) {
+ 	return (void*)0;
+ }
+ 
++// Archive verification: the backup self-test of compressed archives and the
++// check of every archive before a restore wipes anything use the same reader.
++#define VERIFY_IO_SIZE (1024 * 1024)
++
++static string Sha256_Hex(SHA256_CTX *ctx);
++
++namespace {
++
++// Reads one archive front to back. Every byte of the file goes through the
++// digest (if any); a gzip archive is inflated in-process, which checks the
++// CRC-32 and length in the trailer of each gzip member (RFC 1952).
++class Archive_Reader {
++public:
++	Archive_Reader(twrpDigest *file_digest) : short_read(false), stream_crc(crc32(0L, Z_NULL, 0)), stream_size(0),
++		fd(-1), digest(file_digest), gz(false), zs_ready(false), in_used(0), in_pos(0), file_eof(false), stream_end(false) {
++		memset(&zs, 0, sizeof(zs));
++	}
++	~Archive_Reader() {
++		if (zs_ready)
++			inflateEnd(&zs);
++		if (fd >= 0)
++			close(fd);
++	}
++	bool Open(const string& filename, bool inflate_input);
++	ssize_t Read(void *buf, size_t len);            // stream bytes; fewer than len only at the end, -1 on error
++	bool Skip(unsigned long long len, SHA256_CTX *ctx = NULL, unsigned long long hash_len = 0); // ctx: SHA-256 of the first hash_len bytes
++	bool Finish(unsigned long long *trailing_bytes); // reads the rest of the file
++
++	string error;
++	bool short_read;                                // a Read() ran into the end of the stream
++	unsigned long stream_crc;
++	unsigned long long stream_size;
++
++private:
++	bool Fill();
++	ssize_t Read_Some(unsigned char *buf, size_t len);
++
++	int fd;
++	twrpDigest *digest;
++	bool gz, zs_ready;
++	z_stream zs;
++	std::vector<unsigned char> in_buf, scratch;
++	size_t in_used, in_pos;
++	bool file_eof, stream_end;
++};
++
++bool Archive_Reader::Open(const string& filename, bool inflate_input) {
++	fd = open(filename.c_str(), O_RDONLY | O_CLOEXEC | O_LARGEFILE);
++	if (fd < 0) {
++		error = string("unable to open: ") + strerror(errno);
++		return false;
++	}
++	posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
++	in_buf.resize(VERIFY_IO_SIZE);
++	gz = inflate_input;
++	if (gz) {
++		// 16 + MAX_WBITS: gzip format only, trailer CRC-32/ISIZE checked
++		if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
++			error = "inflateInit2 failed";
++			return false;
++		}
++		zs_ready = true;
++	}
++	return true;
++}
++
++bool Archive_Reader::Fill() {
++	ssize_t n;
++
++	do {
++		n = read(fd, in_buf.data(), in_buf.size());
++	} while (n < 0 && errno == EINTR);
++	if (n < 0) {
++		error = string("read error: ") + strerror(errno);
++		return false;
++	}
++	if (n == 0)
++		file_eof = true;
++	else if (digest)
++		digest->update(in_buf.data(), n);
++	in_used = n;
++	in_pos = 0;
++	zs.next_in = in_buf.data();
++	zs.avail_in = n;
++	return true;
++}
++
++ssize_t Archive_Reader::Read_Some(unsigned char *buf, size_t len) {
++	if (!gz) {
++		if (in_pos == in_used) {
++			if (file_eof || !Fill())
++				return file_eof ? 0 : -1;
++			if (in_used == 0)
++				return 0;
++		}
++		size_t n = min(len, in_used - in_pos);
++		memcpy(buf, in_buf.data() + in_pos, n);
++		in_pos += n;
++		return n;
++	}
++	while (!stream_end) {
++		if (zs.avail_in == 0 && !file_eof && !Fill())
++			return -1;
++		zs.next_out = buf;
++		zs.avail_out = len;
++		int ret = inflate(&zs, Z_NO_FLUSH);
++		size_t produced = len - zs.avail_out;
++		if (ret == Z_STREAM_END) {
++			// end of a gzip member; pigz writes one, but more may follow
++			if (zs.avail_in == 0 && !file_eof && !Fill())
++				return -1;
++			if (zs.avail_in == 0 && file_eof)
++				stream_end = true;
++			else if (inflateReset(&zs) != Z_OK) {
++				error = "inflateReset failed";
++				return -1;
++			}
++		} else if (ret == Z_BUF_ERROR) {
++			if (zs.avail_in == 0 && file_eof) {
++				error = "compressed data ends early (truncated)";
++				return -1;
++			}
++		} else if (ret != Z_OK) {
++			error = string("gzip: ") + (zs.msg ? zs.msg : "invalid compressed data");
++			return -1;
++		}
++		if (produced > 0)
++			return produced;
++	}
++	return 0;
++}
++
++ssize_t Archive_Reader::Read(void *buf, size_t len) {
++	unsigned char *ptr = (unsigned char *) buf;
++	size_t done = 0;
++
++	while (done < len) {
++		ssize_t n = Read_Some(ptr + done, len - done);
++		if (n < 0)
++			return -1;
++		if (n == 0) {
++			short_read = true;
++			break;
++		}
++		stream_crc = crc32(stream_crc, ptr + done, n);
++		done += n;
++	}
++	stream_size += done;
++	return done;
++}
++
++bool Archive_Reader::Skip(unsigned long long len, SHA256_CTX *ctx, unsigned long long hash_len) {
++	if (!gz && !digest && !ctx) {
++		// nothing needs these bytes: seek over them
++		size_t buffered = min((unsigned long long)(in_used - in_pos), len);
++		struct stat st;
++		in_pos += buffered;
++		len -= buffered;
++		if (len == 0)
++			return true;
++		off64_t pos = lseek64(fd, 0, SEEK_CUR);
++		if (pos < 0 || fstat(fd, &st) != 0) {
++			error = string("seek error: ") + strerror(errno);
++			return false;
++		}
++		if ((unsigned long long)(st.st_size - pos) < len) {
++			short_read = true;
++			return false;
++		}
++		return lseek64(fd, len, SEEK_CUR) >= 0;
++	}
++	if (scratch.empty())
++		scratch.resize(VERIFY_IO_SIZE);
++	while (len > 0) {
++		size_t want = min((unsigned long long)scratch.size(), len);
++		ssize_t n = Read(scratch.data(), want);
++		if (n != (ssize_t)want)
++			return false;
++		if (ctx && hash_len > 0) {
++			size_t h = min((unsigned long long)want, hash_len);
++			SHA256_Update(ctx, scratch.data(), h);
++			hash_len -= h;
++		}
++		len -= want;
++	}
++	return true;
++}
++
++bool Archive_Reader::Finish(unsigned long long *trailing_bytes) {
++	*trailing_bytes = 0;
++	if (!gz && !digest) {
++		struct stat st;
++		off64_t pos = lseek64(fd, 0, SEEK_CUR);
++		if (pos >= 0 && fstat(fd, &st) == 0 && st.st_size > pos)
++			*trailing_bytes = st.st_size - pos + (in_used - in_pos);
++		return true;
++	}
++	if (scratch.empty())
++		scratch.resize(VERIFY_IO_SIZE);
++	for (;;) {
++		ssize_t n = Read(scratch.data(), scratch.size());
++		if (n < 0)
++			return false;
++		for (ssize_t i = 0; i < n; i++)
++			if (scratch[i] != 0)
++				(*trailing_bytes)++;
++		if (n < (ssize_t)scratch.size())
++			return true;
++	}
++}
++
++// libtar reads the headers through this reader
++static __thread Archive_Reader *verify_reader = NULL;
++
++static ssize_t verify_read(int fd __unused, void *buf, size_t len) {
++	return verify_reader->Read(buf, len);
++}
++
++static int verify_open(const char *pathname __unused, int flags __unused, ...) {
++	errno = EINVAL;
++	return -1;
++}
++
++static int verify_close(int fd __unused) {
++	return 0;
++}
++
++static ssize_t verify_write(int fd __unused, const void *buf __unused, size_t len __unused) {
++	errno = EBADF;
++	return -1;
++}
++
++static tartype_t verify_type = { verify_open, verify_close, verify_read, verify_write };
++
++} // namespace
++
++// Reads an archive once: the digest of its bytes (if digest is given), a full
++// gunzip if it is compressed, and with check_structure every tar header from
++// the first to the end-of-archive marker, parsed by libtar as the restore
++// will and with the contents of every file skipped over. Encrypted archives
++// can only be digested. Returns 0 if everything checked out.
++int twrpTar::Verify_Archive(const string& filename, twrpDigest *digest, bool check_structure, Archive_Check *result,
++		const Backup_Manifest *manifest, std::vector<size_t> *found) {
++	Archive_Type type = TWFunc::Get_File_Type(filename);
++	string last_name = "(start of archive)";
++
++	result->compressed = type == COMPRESSED;
++	result->encrypted = type == ENCRYPTED;
++	result->entries = result->data_size = result->stream_size = result->trailing_bytes = 0;
++	result->stream_crc = 0;
++	result->error.clear();
++	if (result->encrypted)
++		check_structure = false;
++
++	Archive_Reader reader(digest);
++	if (!reader.Open(filename, check_structure && result->compressed)) {
++		result->error = reader.error;
++		return -1;
++	}
++	if (check_structure) {
++		TAR *vt = NULL;
++		int ret;
++
++		verify_reader = &reader;
++		if (tar_fdopen(&vt, 0, (char*) filename.c_str(), &verify_type, O_RDONLY, 0, TWTAR_FLAGS) != 0) {
++			verify_reader = NULL;
++			result->error = "tar_fdopen failed";
++			return -1;
++		}
++		while ((ret = th_read(vt)) == 0) {
++			char *name = th_get_pathname(vt);
++			if (name)
++				last_name = name;
++			result->entries++;
++			if (TH_ISREG(vt)) {
++				int64_t size = th_get_size(vt);
++				unsigned long long padded = ((unsigned long long)size + T_BLOCKSIZE - 1) & ~((unsigned long long)T_BLOCKSIZE - 1);
++				const Manifest_Entry *entry = NULL;
++				SHA256_CTX ctx;
++				if (manifest) {
++					// every regular file must be the one the backup read
++					std::map<string, size_t>::const_iterator it = manifest->by_archive_name.find(last_name);
++					if (it == manifest->by_archive_name.end()) {
++						result->error = "'" + last_name + "' is not in the manifest";
++						break;
++					}
++					entry = &manifest->entries[it->second];
++					const char *con = vt->th_buf.selinux_context ? vt->th_buf.selinux_context : "-";
++					if (entry->size != (unsigned long long)size || entry->mtime != (unsigned long long)th_get_mtime(vt)
++							|| entry->mode != (unsigned)oct_to_int(vt->th_buf.mode, sizeof(vt->th_buf.mode))
++							|| entry->uid != (unsigned)oct_to_int(vt->th_buf.uid, sizeof(vt->th_buf.uid))
++							|| entry->gid != (unsigned)oct_to_int(vt->th_buf.gid, sizeof(vt->th_buf.gid))
++							|| entry->selinux != con) {
++						result->error = "header of '" + last_name + "' differs from the manifest";
++						break;
++					}
++					if (found)
++						found->push_back(it->second);
++					SHA256_Init(&ctx);
++				}
++				if (size < 0 || !reader.Skip(padded, entry ? &ctx : NULL, size)) {
++					result->error = reader.error.empty() ? "archive ends inside the contents of '" + last_name + "' (truncated)" : reader.error;
++					break;
++				}
++				if (entry && Sha256_Hex(&ctx) != entry->sha256) {
++					result->error = "contents of '" + last_name + "' differ from the manifest";
++					break;
++				}
++				result->data_size += size;
++			}
++		}
++		if (result->error.empty()) {
++			if (ret < 0)
++				result->error = reader.error.empty() ? "invalid tar header after '" + last_name + "'" : reader.error;
++			else if (reader.short_read)
++				// libtar takes the end of the data for the end of the archive
++				result->error = "no end-of-archive marker after '" + last_name + "' (truncated)";
++		}
++		tar_close(vt);
++		verify_reader = NULL;
++	}
++	if (result->error.empty() && !reader.Finish(&result->trailing_bytes))
++		result->error = reader.error.empty() ? "read error" : reader.error;
++	result->stream_crc = reader.stream_crc;
++	result->stream_size = reader.stream_size;
++	return result->error.empty() ? 0 : -1;
++}
++
++// fox_verify_archives (default 1): self-test compressed archives during the
++// backup and read every archive through before a restore
++bool twrpTar::Verify_Archives_Wanted() {
++#ifdef BUILD_TWRPTAR_MAIN
++	return false;
++#else
++	return DataManager::GetIntValue(FOX_VERIFY_ARCHIVES_VAR) != 0;
++#endif
++}
++
++// Reads a compressed archive back as soon as pigz has written it: a full
++// gunzip (CRC-32/ISIZE of the gzip trailer), the CRC-32 and length of the tar
++// stream compared with the bytes handed to pigz, and a walk over every tar
++// header. Each backup thread tests its own archives before it goes on, so the
++// tests run side by side with the other threads. The SHA-256 of the file is
++// taken in the same pass, which spares the digest pass a second read.
++int twrpTar::Selftest_Archive() {
++#ifdef BUILD_TWRPTAR_MAIN
++	return 0;
++#else
++	unsigned long sent_crc;
++	unsigned long long sent_size;
++	Archive_Check check;
++	twrpDigest *digest = NULL;
++	time_t start = time(NULL);
++	int ret;
++
++	if (tar_stream_crc_end(&sent_crc, &sent_size) != 0)
++		return 0;
++#ifndef TW_NO_SHA2_LIBRARY
++	if (Inline_Digest_Wanted())
++		digest = new twrpSHA256();
++#endif
++	ret = Verify_Archive(tarfn, digest, true, &check);
++	if (ret == 0 && (check.stream_crc != sent_crc || check.stream_size != sent_size)) {
++		char msg[160];
++		snprintf(msg, sizeof(msg), "holds %llu bytes with CRC-32 %08lx, %llu bytes with CRC-32 %08lx were written",
++			check.stream_size, check.stream_crc, sent_size, sent_crc);
++		check.error = msg;
++		ret = -1;
++	}
++	if (ret != 0) {
++		gui_msg(Msg(msg::kError, "archive_selftest_fail=Self-test of '{1}' failed: {2}")(tarfn)(check.error));
++		delete digest;
++		return -1;
++	}
++	LOGINFO("Self-test of '%s' passed: %llu entries, %llu bytes of tar, CRC-32 %08lx, %ds\n", tarfn.c_str(),
++		check.entries, check.stream_size, check.stream_crc, (int)(time(NULL) - start));
++	if (digest) {
++		// same line twrpDigestDriver::Write_Digest makes, which then keeps it
++		string digest_filename = tarfn + ".sha2";
++		string digest_str = digest->return_digest_string() + "  " + TWFunc::Get_Filename(tarfn) + "\n";
++		if (TWFunc::write_to_file(digest_filename, digest_str))
++			tw_set_default_metadata(digest_filename.c_str());
++		else
++			LOGINFO("Unable to write '%s', the digest pass will make it\n", digest_filename.c_str());
++		delete digest;
++	}
++	return 0;
++#endif
++}
++
+ int twrpTar::addFilesToExistingTar(vector <string> files, string fn) {
+ 	char* charTarFile = (char*) fn.c_str();
+ 
+@@ -1158,6 +1553,9 @@ int twrpTar::createTar() {
+ 				gui_err("backup_error=Error creating backup.");
+ 				return -1;
+ 			}
++			archive_selftest = !part_settings->adbbackup && Verify_Archives_Wanted();
++			if (archive_selftest)
++				tar_stream_crc_begin();
+ 		}
+ 	} else if (use_encryption) {
+ 		// Encrypted
+@@ -1485,6 +1883,11 @@ int twrpTar::closeTar() {
+ 		if (oaes_pid > 0 && TWFunc::Wait_For_Child(oaes_pid, &status, "openaes") != 0)
+ 			return -1;
+ 	}
++	if (archive_selftest) {
++		archive_selftest = false;
++		if (Selftest_Archive() != 0)
++			return -1;
++	}
+ 	if (inline_digest) {
+ 		// Same "<digest>  <file>" line twrpDigestDriver::Write_Digest makes,
+ 		// which then keeps it instead of reading the archive again
+diff --git a/twrpTar.hpp b/twrpTar.hpp
+index 73e4ad5e..cb055b12 100644
+--- a/twrpTar.hpp
++++ b/twrpTar.hpp
+@@ -39,6 +39,20 @@ struct TarListStruct {
+ 	unsigned thread_id;
+ };
+ 
++class twrpDigest;
++class Tar_Restore_Meta;
++
++// Result of twrpTar::Verify_Archive()
++struct Archive_Check {
++	bool compressed;
++	bool encrypted;
++	unsigned long long entries;          // tar headers read
++	unsigned long long data_size;        // bytes of regular file contents in the archive
++	unsigned long long stream_size;      // bytes of tar stream read (all of it unless skipped by seeking)
++	unsigned long stream_crc;            // CRC-32 of those bytes
++	unsigned long long trailing_bytes;   // non-zero bytes after the end-of-archive marker
++	string error;
++};
+ struct thread_data_struct {
+ 	std::vector<TarListStruct> *TarList;
+ 	unsigned thread_id;
+@@ -77,6 +91,7 @@ private:
+ 	int entryExists(string entry);
+ 	int closeTar();
+ 	bool Inline_Digest_Wanted();
++	int Selftest_Archive();
+ 	int removeEOT(string tarFile);
+ 	int extractTar();
+ 	string Strip_Root_Dir(string Path);
+@@ -95,6 +110,7 @@ private:
+ 	unsigned long long Total_Backup_Size;
+ 	bool include_root_dir;
+ 	bool inline_digest;
++	bool archive_selftest;
+ 	TAR *t;
+ 	tartype_t tar_type; // Only used in createTar() but variable must persist while the tar is open
+ 	int fd;
+diff --git a/variables.h b/variables.h
+index 550f520b..f4a750e5 100644
+--- a/variables.h
++++ b/variables.h
+@@ -231,6 +231,13 @@ static int Fox_Current_ROM_IsMIUI = 0; // is the currently installed ROM a MIUI
+ #define TW_FORCE_DIGEST_CHECK_VAR   "tw_force_digest_check"
+ #define TW_SKIP_DIGEST_CHECK_VAR    "tw_skip_digest_check"
+ #define TW_SKIP_DIGEST_GENERATE_VAR "tw_skip_digest_generate"
++// 1 (default): self-test compressed backup archives, read every archive through before a restore;
++// 2: also check archive contents against "<backup>.manifest" before and the restored files after a restore
++#define FOX_VERIFY_ARCHIVES_VAR     "fox_verify_archives"
++// 1 (default): write "<backup>.manifest" (every regular file with its SHA-256) for tar backups
++#define FOX_BACKUP_MANIFEST_VAR     "fox_backup_manifest"
++// 1: restore /data as one F2FS transaction (checkpoint=disable until it succeeded); default 0
++#define FOX_RESTORE_ATOMIC_VAR      "fox_restore_atomic"
+ #define TW_SIGNED_ZIP_VERIFY_VAR    "tw_signed_zip_verify"
+ #define TW_INSTALL_REBOOT_VAR       "tw_install_reboot"
+ #define TW_TIME_ZONE_VAR            "tw_time_zone"

@@ -1,0 +1,442 @@
+From eaa4d3d1848573a6a80170dbf2501ebbf8c87601 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 12/19] restore: verify every archive before wiping anything
+
+Run_Restore() wiped each partition and then found out, part by part,
+whether its archives were intact. Now, before the first wipe, every
+archive of every selected partition is read once on up to 8 threads:
+parts list, SHA-256 (when digest checking is on), full gunzip of
+compressed parts and a walk over all tar headers. Any failure aborts the
+restore with nothing touched.
+
+New ORS command: 'twrp verifybackup <folder>' runs the same checks, with
+digests forced, without restoring.
+
+Measured on sapphire: 26 parts / 37.9 GB verified in 11-13 s; complete
+/data restore 156-190 s.
+---
+ openrecoveryscript.cpp |  10 ++
+ partitionmanager.cpp   |  75 +++++++++++++-
+ partitions.hpp         |   1 +
+ twrpDigestDriver.cpp   | 218 +++++++++++++++++++++++++++++++++++++++++
+ twrpDigestDriver.hpp   |   9 ++
+ 5 files changed, 310 insertions(+), 3 deletions(-)
+
+diff --git a/openrecoveryscript.cpp b/openrecoveryscript.cpp
+index ede99946..e6d85fdb 100755
+--- a/openrecoveryscript.cpp
++++ b/openrecoveryscript.cpp
+@@ -313,6 +313,16 @@ int OpenRecoveryScript::run_script_file(void) {
+ 					ret_val = 1;
+ 				else
+ 					gui_msg("done=Done.");
++			} else if (strcmp(command, "verifybackup") == 0) {
++				// verifybackup <folder>: check a backup as a restore would before wiping, without restoring
++				string folder = value;
++				PartitionManager.Mount_All_Storage();
++				if (!folder.empty() && folder[0] != '/')
++					folder = DataManager::GetStrValue(TW_BACKUPS_FOLDER_VAR) + "/" + folder;
++				if (folder.empty() || !PartitionManager.Verify_Backup_Folder(folder))
++					ret_val = 1;
++				else
++					gui_msg("done=Done.");
+ 			} else if (strcmp(command, "set_active") == 0) {
+ 			#ifdef AB_OTA_UPDATER
+ 				string aSlot = PartitionManager.Get_Active_Slot_Suffix();
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index 694ef78f..cb9b5069 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -1507,7 +1507,11 @@ bool TWPartitionManager::Restore_Partition(PartitionSettings *part_settings) {
+ 
+ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 	PartitionSettings part_settings;
+-	int check_digest;
++	int check_digest, verify_archives;
++	std::vector<Backup_Archive> verify_list;
++	bool atomic_data = false;
++	unsigned long long data_restore_size = 0;
++	string data_restore_fs;
+ 
+ 	time_t rStart, rStop;
+ 	time(&rStart);
+@@ -1528,6 +1532,7 @@ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 		return false;
+ 
+ 	DataManager::GetValue(TW_SKIP_DIGEST_CHECK_VAR, check_digest);
++	DataManager::GetValue(FOX_VERIFY_ARCHIVES_VAR, verify_archives);
+ 	if (check_digest > 0) {
+ 		// Check Digest files first before restoring to ensure that all of them match before starting a restore
+ 		TWFunc::GUI_Operation_Text(TW_VERIFY_DIGEST_TEXT, gui_parse_text("{@verifying_digest}"));
+@@ -1555,8 +1560,8 @@ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 					gui_msg(Msg(msg::kWarning, "restore_system_context=Unable to get default context for {1} -- Android may not boot.")(Get_Android_Root_Path()));
+ 				}
+ 
+-				if (check_digest > 0 && !twrpDigestDriver::Check_Digest(Full_Filename))
+-					return false;
++				// checked below, all archives together, before anything is wiped
++				verify_list.push_back(Backup_Archive(Full_Filename, part_settings.Part->Is_File_System(part_settings.Part->Get_Restore_File_System(&part_settings))));
+ 				part_settings.partition_count++;
+ 				part_settings.total_restore_size += part_settings.Part->Get_Restore_Size(&part_settings);
+ 				if (part_settings.Part->Has_SubPartition) {
+@@ -1586,6 +1591,21 @@ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 		return false;
+ 	}
+ 
++	// Nothing has been wiped yet: read every archive of every selected
++	// partition through (digest, gunzip, tar headers) and stop here if any
++	// of them would make the restore fail halfway
++	TWFunc::GUI_Operation_Text(TW_VERIFY_DIGEST_TEXT, gui_parse_text("{@verifying_digest}"));
++	if (!twrpDigestDriver::Verify_Backup(verify_list, check_digest > 0, verify_archives != 0, verify_archives >= 2)) {
++		gui_msg(Msg(msg::kError, "restore_verify_abort=Backup verification failed: nothing was wiped or restored."));
++		return false;
++	}
++
++	if (DataManager::GetIntValue(FOX_RESTORE_ATOMIC_VAR) != 0 && !data_restore_fs.empty()) {
++		if (!Begin_Atomic_Data_Restore(Find_Partition_By_Path("/data"), data_restore_fs, data_restore_size))
++			return false;
++		atomic_data = true;
++	}
++
+ 	gui_msg(Msg("restore_part_count=Restoring {1} partitions...")(part_settings.partition_count));
+ 	gui_msg(Msg("total_restore_size=Total restore size is {1}MB")(part_settings.total_restore_size / 1048576));
+ 	DataManager::SetProgress(0.0);
+@@ -1626,6 +1646,55 @@ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 	return true;
+ }
+ 
++// "twrp verifybackup <folder>": every check Run_Restore makes before it wipes
++// anything, with digests and archive contents always checked, and no restore.
++bool TWPartitionManager::Verify_Backup_Folder(const string& Backup_Folder) {
++	PartitionSettings part_settings;
++	std::vector<Backup_Archive> verify_list;
++	string Restore_List, restore_path;
++	size_t start_pos = 0, end_pos;
++	time_t start = time(NULL);
++
++	part_settings.Backup_Folder = Backup_Folder;
++	part_settings.Part = NULL;
++	part_settings.adbbackup = false;
++	part_settings.PM_Method = PM_RESTORE;
++	if (!TWFunc::Path_Exists(Backup_Folder)) {
++		gui_msg(Msg(msg::kError, "locate_backup_err=Unable to locate backup '{1}'")(Backup_Folder));
++		return false;
++	}
++	gui_msg(Msg("verify_backup_start=Verifying backup '{1}'...")(Backup_Folder));
++	Set_Restore_Files(Backup_Folder);
++	DataManager::GetValue("tw_restore_list", Restore_List);
++	end_pos = Restore_List.find(";", start_pos);
++	while (end_pos != string::npos && start_pos < Restore_List.size()) {
++		restore_path = Restore_List.substr(start_pos, end_pos - start_pos);
++		TWPartition *Part = Find_Partition_By_Path(restore_path);
++		if (Part != NULL) {
++			part_settings.Part = Part;
++			verify_list.push_back(Backup_Archive(Backup_Folder + "/" + Part->Backup_FileName, Part->Is_File_System(Part->Get_Restore_File_System(&part_settings))));
++			if (Part->Has_SubPartition) {
++				for (std::vector<TWPartition*>::iterator subpart = Partitions.begin(); subpart != Partitions.end(); subpart++) {
++					if ((*subpart)->Is_SubPartition && (*subpart)->SubPartition_Of == Part->Mount_Point)
++						verify_list.push_back(Backup_Archive(Backup_Folder + "/" + (*subpart)->Backup_Name + "." + (*subpart)->Current_File_System + ".win",
++							(*subpart)->Is_File_System((*subpart)->Current_File_System)));
++				}
++			}
++		}
++		start_pos = end_pos + 1;
++		end_pos = Restore_List.find(";", start_pos);
++	}
++	if (verify_list.empty()) {
++		gui_err("no_part_restore=No partitions selected for restore.");
++		return false;
++	}
++	bool ret = twrpDigestDriver::Verify_Backup(verify_list, true, true, true);
++	if (ret)
++		gui_msg(Msg(msg::kHighlight, "verify_backup_ok=[BACKUP VERIFIED IN {1} SECONDS]")((int)difftime(time(NULL), start)));
++	else
++		gui_msg(Msg(msg::kError, "verify_backup_fail=[BACKUP VERIFICATION FAILED]"));
++	return ret;
++}
+ void TWPartitionManager::Set_Restore_Files(string Restore_Name) {
+ 	// Start with the default values
+ 	string Restore_List;
+diff --git a/partitions.hpp b/partitions.hpp
+index ea1f80b0..39b501e9 100644
+--- a/partitions.hpp
++++ b/partitions.hpp
+@@ -374,6 +374,7 @@ public:
+ 	bool Recreate_Logs_Dir();                                                 // Recreate TWRP_AB_LOGS_DIR after wipe
+ 	std::vector<users_struct>* Get_Users_List();                              // Returns pointer to list of users
+     	int Run_Restore(const string& Restore_Name);                              	  // Restores a backup
++	bool Verify_Backup_Folder(const string& Backup_Folder);                  // The checks a restore makes before wiping, digests included, without restoring
+ 	bool Write_ADB_Stream_Header(uint64_t partition_count);                   // Write ADB header over twrpbu FIFO
+ 	bool Write_ADB_Stream_Trailer();                                          // Write ADB trailer over twrpbu FIFO
+ 	void Set_Restore_Files(string Restore_Name);                              // Used to gather a list of available backup partitions for the user to select for a restore
+diff --git a/twrpDigestDriver.cpp b/twrpDigestDriver.cpp
+index 1afc713f..49819f1a 100755
+--- a/twrpDigestDriver.cpp
++++ b/twrpDigestDriver.cpp
+@@ -22,6 +22,15 @@
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <atomic>
++#include <map>
++#include <mutex>
++#include <pthread.h>
++#include <openssl/sha.h>
++#include <selinux/selinux.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
+ #include <string>
+ #include <unistd.h>
+ #include "data.hpp"
+@@ -35,6 +44,7 @@
+ #include "twrpDigest/twrpDigest.hpp"
+ #include "twrpDigest/twrpMD5.hpp"
+ #include "twrpDigest/twrpSHA.hpp"
++#include "twrpTar.hpp"
+ 
+ std::vector<string> PartFilenames;
+ 
+@@ -277,6 +287,214 @@ std::vector<string> twrpDigestDriver::Split_Archive_Parts(string Full_Filename)
+ 				break;
+ 			parts.push_back(filename);
+ 		}
++	}
++	return parts;
++}
++
++namespace {
++
++struct Verify_Job {
++	string filename;
++	string digest_file;          // empty: no digest to check
++	bool use_sha2;
++	bool check_structure;
++	const Backup_Manifest *manifest;  // check file contents against it
++	size_t set;                  // index of the archive set
++	std::vector<size_t> found;   // manifest entries seen in this archive
++	unsigned long long size;
++	Archive_Check result;
++	string error;
++	int seconds;
++};
++
++struct Verify_State {
++	std::vector<Verify_Job> *jobs;
++	std::atomic<size_t> next;
++	std::atomic<unsigned long long> done_bytes;
++	std::atomic<unsigned> running;
++};
++
++void Run_Verify_Job(Verify_Job *job) {
++	twrpDigest *digest = NULL;
++	time_t start = time(NULL);
++
++	if (!job->digest_file.empty()) {
++#ifndef TW_NO_SHA2_LIBRARY
++		if (job->use_sha2)
++			digest = new twrpSHA256();
++		else
++#endif
++			digest = new twrpMD5();
++	}
++	if (twrpTar::Verify_Archive(job->filename, digest, job->check_structure, &job->result, job->manifest, &job->found) != 0) {
++		job->error = job->result.error;
++	} else if (digest) {
++		string expected, actual = digest->return_digest_string() + "  " + TWFunc::Get_Filename(job->filename);
++		if (TWFunc::read_file(job->digest_file, expected) != 0)
++			job->error = "unable to read " + job->digest_file;
++		else if (expected != actual)
++			job->error = "digest does not match " + TWFunc::Get_Filename(job->digest_file);
++	}
++	delete digest;
++	job->seconds = (int)(time(NULL) - start);
++}
++
++void* Verify_Thread(void *cookie) {
++	Verify_State *state = (Verify_State*) cookie;
++	size_t i;
++
++	while ((i = state->next++) < state->jobs->size()) {
++		Run_Verify_Job(&state->jobs->at(i));
++		state->done_bytes += state->jobs->at(i).size;
++	}
++	state->running--;
++	return NULL;
++}
++
++bool Bigger_Job(const Verify_Job& a, const Verify_Job& b) {
++	return a.size > b.size;
++}
++
++} // namespace
++
++// Checks a backup before a restore wipes anything: the parts list of every
++// archive set, then every archive read through once on up to 8 threads, with
++// its digest (check_digest; a missing digest file is an error when the backup
++// has digests), a full gunzip of compressed archives and a walk over all tar
++// headers to the end-of-archive marker (check_structure).
++bool twrpDigestDriver::Verify_Backup(const std::vector<Backup_Archive>& archives, bool check_digest, bool check_structure,
++		bool check_manifest) {
++	std::vector<Verify_Job> jobs;
++	std::vector<Backup_Manifest> manifests(archives.size());
++	std::vector<bool> has_manifest(archives.size(), false);
++	unsigned long long total_bytes = 0;
++	time_t start = time(NULL);
++	bool ret = true;
++
++	sync();
++	for (size_t a = 0; a < archives.size(); a++) {
++		std::vector<string> parts;
++		if (!Check_Parts_List(archives[a].Full_Filename, parts)) {
++			ret = false;
++			continue;
++		}
++		bool digest_required = check_digest && Has_Any_Digest(parts);
++		string manifest_file = archives[a].Full_Filename + ".manifest";
++		if (check_manifest && check_structure && archives[a].is_tar && TWFunc::Path_Exists(manifest_file)) {
++			string error;
++			if (!manifests[a].Load(manifest_file, error)) {
++				gui_msg(Msg(msg::kError, "manifest_error=Unable to use '{1}': {2}")(manifest_file)(error));
++				ret = false;
++				continue;
++			}
++			has_manifest[a] = true;
++			LOGINFO("Checking archive contents against '%s' (%zu files)\n", manifest_file.c_str(), manifests[a].entries.size());
++		}
++		if (check_digest && !digest_required)
++			gui_msg(Msg(msg::kWarning, "no_digest_for=Skipping Digest check for '{1}': backup made without Digest.")(archives[a].Full_Filename));
++		for (size_t i = 0; i < parts.size(); i++) {
++			Verify_Job job;
++			job.filename = parts[i];
++			job.use_sha2 = false;
++			job.check_structure = check_structure && archives[a].is_tar;
++			job.manifest = has_manifest[a] ? &manifests[a] : NULL;
++			job.set = a;
++			job.size = TWFunc::Get_File_Size(parts[i]);
++			job.seconds = 0;
++			if (digest_required) {
++				job.digest_file = Find_Digest_File(parts[i], &job.use_sha2);
++				if (job.digest_file.empty()) {
++					gui_msg(Msg(msg::kError, "digest_missing=Digest file missing for '{1}'.")(parts[i]));
++					ret = false;
++					continue;
++				}
++			}
++			if (job.digest_file.empty() && !job.check_structure)
++				continue;
++			total_bytes += job.size;
++			jobs.push_back(job);
++		}
++	}
++	if (!ret || jobs.empty())
++		return ret;
++
++	// biggest first, so that the threads run out of work at about the same time
++	std::sort(jobs.begin(), jobs.end(), Bigger_Job);
++	unsigned thread_count = sysconf(_SC_NPROCESSORS_ONLN), created = 0;
++	if (thread_count > 8)
++		thread_count = 8;
++	if (thread_count > jobs.size())
++		thread_count = jobs.size();
++	if (thread_count < 1)
++		thread_count = 1;
++	gui_msg(Msg("verify_archives=Verifying {1} archives ({2} MB) with {3} threads...")(jobs.size())(total_bytes / 1048576)(thread_count));
++
++	Verify_State state;
++	pthread_t threads[8];
++	state.jobs = &jobs;
++	state.next = 0;
++	state.done_bytes = 0;
++	state.running = 0;
++	for (unsigned t = 0; t < thread_count; t++) {
++		state.running++;
++		if (pthread_create(&threads[created], NULL, Verify_Thread, &state) == 0)
++			created++;
++		else
++			state.running--;
++	}
++	if (created == 0) {
++		state.running++;
++		Verify_Thread(&state);
++	}
++	while (state.running > 0) {
++		DataManager::SetProgress(total_bytes ? (float)state.done_bytes / (float)total_bytes : 0.0);
++		usleep(250000);
++	}
++	for (unsigned t = 0; t < created; t++)
++		pthread_join(threads[t], NULL);
++	DataManager::SetProgress(0.0);
++
++	for (size_t i = 0; i < jobs.size(); i++) {
++		if (!jobs[i].error.empty()) {
++			gui_msg(Msg(msg::kError, "verify_archive_fail=Verification of '{1}' failed: {2}")(jobs[i].filename)(jobs[i].error));
++			ret = false;
++			continue;
++		}
++		LOGINFO("Verified '%s'%s%s%s: %llu tar entries, %llu bytes, %ds\n", jobs[i].filename.c_str(),
++			jobs[i].digest_file.empty() ? "" : " digest",
++			jobs[i].result.compressed && jobs[i].check_structure ? " gunzip" : "",
++			jobs[i].check_structure ? " tar" : "",
++			jobs[i].result.entries, jobs[i].size, jobs[i].seconds);
++		if (jobs[i].result.trailing_bytes)
++			LOGINFO("'%s' has %llu bytes after the end-of-archive marker\n", jobs[i].filename.c_str(), jobs[i].result.trailing_bytes);
++	}
++	for (size_t a = 0; a < archives.size() && ret; a++) {
++		// every file the backup read must be in one of the archives
++		if (!has_manifest[a])
++			continue;
++		std::vector<bool> seen(manifests[a].entries.size(), false);
++		unsigned long long missing = 0;
++		for (size_t i = 0; i < jobs.size(); i++) {
++			if (jobs[i].set == a) {
++				for (size_t f = 0; f < jobs[i].found.size(); f++)
++					seen[jobs[i].found[f]] = true;
++			}
++		}
++		for (size_t f = 0; f < seen.size(); f++) {
++			if (!seen[f] && missing++ < 10)
++				LOGINFO("'%s' (archive %s) is in the manifest but not in the archives\n", manifests[a].entries[f].path.c_str(), manifests[a].entries[f].archive.c_str());
++		}
++		if (missing > 0) {
++			gui_msg(Msg(msg::kError, "manifest_missing={1} files of '{2}' are missing from its archives.")(missing)(archives[a].Full_Filename));
++			ret = false;
++		} else {
++			LOGINFO("All %zu files of the manifest of '%s' found with matching contents\n", seen.size(), archives[a].Full_Filename.c_str());
++		}
++	}
++	if (ret)
++		gui_msg(Msg("verify_archives_ok=All {1} archives verified in {2} seconds.")(jobs.size())((int)(time(NULL) - start)));
++	return ret;
++}
+ 		return true;
+ 	}
+ 	return Check_File_Digest(Full_Filename); // Single file archive
+diff --git a/twrpDigestDriver.hpp b/twrpDigestDriver.hpp
+index f35ad247..7f8e517b 100755
+--- a/twrpDigestDriver.hpp
++++ b/twrpDigestDriver.hpp
+@@ -22,6 +22,13 @@
+ #include <vector>
+ #include "twrpDigest/twrpDigest.hpp"
+ 
++// One partition (or subpartition) archive set of a backup, see Verify_Backup()
++struct Backup_Archive {
++	Backup_Archive(const string& filename, bool tar) : Full_Filename(filename), is_tar(tar) {}
++	string Full_Filename;   // <folder>/<name>.<fs>.win
++	bool is_tar;            // tar archive(s), not a partition image
++};
++
+ class twrpDigestDriver {
+ public:
+ 
+@@ -38,6 +45,8 @@ public:
+ 	static std::vector<string> Archive_Parts_On_Disk(const string& Full_Filename); // every <name>NNN(N) file, gaps included
+ 	static bool Write_Parts_List(const string& Full_Filename);     // <name>.parts: archives and sizes of a tar backup
+ 	static bool Check_Parts_List(const string& Full_Filename, std::vector<string>& parts); // parts on disk == parts written
++	static bool Verify_Backup(const std::vector<Backup_Archive>& archives, bool check_digest, bool check_structure,
++		bool check_manifest = false);                                   // every archive, in parallel, before anything is wiped
+ 	static bool Inline_Digest_Exists(const string& Full_Filename, const string& digest_filename); // .sha2 made by twrpTar while writing
+ 
+ };

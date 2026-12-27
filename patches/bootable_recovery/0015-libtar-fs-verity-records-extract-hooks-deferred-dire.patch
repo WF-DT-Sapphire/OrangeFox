@@ -1,0 +1,1314 @@
+From a9b36b0b7c0f681db1f7093e7b2ae1c0d54bc32e Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 15/19] libtar: fs-verity records, extract hooks, deferred
+ directory metadata
+
+Android 15/16 enables fs-verity on APKs installed with a v4 signature
+(.idsig) and refuses such an APK without it: after any tar restore the
+package manager deleted the code of Play-installed Google apps (gms,
+Gmail, Calendar, ...). tar cannot carry fs-verity.
+
+- backup (TAR_STORE_FSVERITY): for a regular file with FS_VERITY_FL,
+  store algorithm, block size, salt, digest and signature in pax 'x'
+  records ("FOX.fsverity", each < 512 bytes so stock libtar skips them)
+- extract hooks (tar_extract_hooks_t) report every extracted file to the
+  caller, which re-enables fs-verity once all threads are done
+- deferred directory metadata (like GNU tar's delayed_set_stat): mode and
+  mtime of directories are applied after extraction, deepest first, so
+  later files do not bump the directory mtimes; this keeps
+  /data/system/package_cache valid and the first boot after a restore
+  does not re-parse every package
+- regular file that cannot be opened for writing because of fs-verity
+  (EPERM): unlink and recreate it
+- th_read(): skip the data of long extended headers
+---
+ libtar/Android.mk |  14 +-
+ libtar/append.c   |   9 +
+ libtar/block.c    | 103 +++++++
+ libtar/extract.c  |  26 +-
+ libtar/fsverity.c | 771 ++++++++++++++++++++++++++++++++++++++++++++++
+ libtar/fsverity.h | 121 ++++++++
+ libtar/handle.c   |   1 +
+ libtar/libtar.h   |  28 ++
+ libtar/util.c     |   8 +
+ 9 files changed, 1074 insertions(+), 7 deletions(-)
+ create mode 100644 libtar/fsverity.c
+ create mode 100644 libtar/fsverity.h
+
+diff --git a/libtar/Android.mk b/libtar/Android.mk
+index c3bb691f..a4bb67a7 100755
+--- a/libtar/Android.mk
++++ b/libtar/Android.mk
+@@ -5,10 +5,11 @@ include $(CLEAR_VARS)
+ 
+ LOCAL_MODULE := libtar
+ LOCAL_MODULE_TAGS := optional
+-LOCAL_SRC_FILES := append.c block.c decode.c encode.c extract.c handle.c output.c util.c wrapper.c basename.c strmode.c libtar_hash.c libtar_list.c dirname.c android_utils.c
++LOCAL_SRC_FILES := append.c block.c decode.c encode.c extract.c handle.c output.c util.c wrapper.c basename.c strmode.c libtar_hash.c libtar_list.c dirname.c android_utils.c fsverity.c
+ LOCAL_C_INCLUDES += $(LOCAL_PATH) \
+-                    external/zlib
+-LOCAL_SHARED_LIBRARIES += libz libc
++                    external/zlib \
++                    external/boringssl/include
++LOCAL_SHARED_LIBRARIES += libz libc libcrypto
+ 
+ LOCAL_C_INCLUDES += external/libselinux/include
+ LOCAL_SHARED_LIBRARIES += libselinux
+@@ -75,10 +76,11 @@ include $(CLEAR_VARS)
+ 
+ LOCAL_MODULE := libtar_static
+ LOCAL_MODULE_TAGS := optional
+-LOCAL_SRC_FILES := append.c block.c decode.c encode.c extract.c handle.c output.c util.c wrapper.c basename.c strmode.c libtar_hash.c libtar_list.c dirname.c android_utils.c
++LOCAL_SRC_FILES := append.c block.c decode.c encode.c extract.c handle.c output.c util.c wrapper.c basename.c strmode.c libtar_hash.c libtar_list.c dirname.c android_utils.c fsverity.c
+ LOCAL_C_INCLUDES += $(LOCAL_PATH) \
+-                    external/zlib
+-LOCAL_STATIC_LIBRARIES += libz libc
++                    external/zlib \
++                    external/boringssl/include
++LOCAL_STATIC_LIBRARIES += libz libc libcrypto_static
+ 
+ LOCAL_C_INCLUDES += external/libselinux/include
+ LOCAL_STATIC_LIBRARIES += libselinux
+diff --git a/libtar/append.c b/libtar/append.c
+index 848925dd..d5169d8f 100755
+--- a/libtar/append.c
++++ b/libtar/append.c
+@@ -102,6 +102,7 @@ tar_append_file(TAR *t, const char *realname, const char *savename)
+ #ifdef DEBUG
+ 	LOG("tar_append_file(): setting header block...");
+ #endif
++	tar_fsverity_free(t->th_buf.fsverity);
+ 	memset(&(t->th_buf), 0, sizeof(struct tar_header));
+ 	th_set_from_stat(t, &s);
+ 
+@@ -317,6 +318,14 @@ tar_append_file(TAR *t, const char *realname, const char *savename)
+ 			return 0;
+                 }
+         }
++	/* get fs-verity; a hard link shares it with the file it links to */
++	else if (TH_ISREG(t) && t->options & TAR_STORE_FSVERITY)
++	{
++		if (tar_fsverity_get_fd(filefd, realname, &t->th_buf.fsverity) != 0)
++			LOG("unable to read the fs-verity state of '%s': %s\n", realname, strerror(errno));
++		else if (t->th_buf.fsverity != NULL)
++			LOG_VERBOSE("  ==> fs-verity: %s\n", realname);
++	}
+ 	close(filefd);
+ #ifdef DEBUG
+ 	LOG("tar_append_file(): writing header");
+diff --git a/libtar/block.c b/libtar/block.c
+index aaedc8e8..efb1dabc 100755
+--- a/libtar/block.c
++++ b/libtar/block.c
+@@ -53,6 +53,20 @@
+ #define ANDROID_USER_CODE_CACHE_TAG "ANDROID.user.inode_code_cache"
+ #define ANDROID_USER_CODE_CACHE_TAG_LEN strlen(ANDROID_USER_CODE_CACHE_TAG)
+ 
++// fs-verity of a regular file in extended ('x') metadata, each record in a
++// header of its own, written before the other records: "FOX.fsverity" holds
++// the parameters and the digest (fsverity.c), "FOX.fsverity.sig" pieces of
++// the builtin signature, if any. Readers that don't know them skip them:
++// every 'x' header here is shorter than a block, and a record holds only
++// printable ASCII.
++#define FSVERITY_KEY "FOX.fsverity"
++#define FSVERITY_TAG FSVERITY_KEY "="
++#define FSVERITY_TAG_LEN strlen(FSVERITY_TAG)
++#define FSVERITY_SIG_KEY "FOX.fsverity.sig"
++#define FSVERITY_SIG_TAG FSVERITY_SIG_KEY "="
++#define FSVERITY_SIG_TAG_LEN strlen(FSVERITY_SIG_TAG)
++#define FSVERITY_SIG_CHUNK 200	/* bytes of signature (400 hex digits) per header */
++
+ /* read a header block */
+ /* FIXME: the return value of this function should match the return value
+ 	  of tar_block_read(), which is a macro which references a prototype
+@@ -159,6 +173,7 @@ th_read(TAR *t)
+ 	t->th_buf.has_user_default = 0;
+ 	t->th_buf.has_user_cache = 0;
+ 	t->th_buf.has_user_code_cache = 0;
++	tar_fsverity_free(t->th_buf.fsverity);
+ 
+ 	memset(&(t->th_buf), 0, sizeof(struct tar_header));
+ 
+@@ -282,6 +297,18 @@ th_read(TAR *t)
+ #ifdef DEBUG
+ 			LOG("    th_read(): Extended header is too long!\n");
+ #endif
++			// skip its data instead of taking it for the next header
++			char buf[T_BLOCKSIZE];
++			for (blocks = (sz + T_BLOCKSIZE - 1) / T_BLOCKSIZE; blocks > 0; blocks--)
++			{
++				i = tar_block_read(t, buf);
++				if (i != T_BLOCKSIZE)
++				{
++					if (i != -1)
++						errno = EINVAL;
++					return -1;
++				}
++			}
+ 		}
+ 		else
+ 		{
+@@ -351,6 +378,19 @@ th_read(TAR *t)
+ #endif
+ 			} // end android user.inode_code_cache xattr
+ 
++			// fs-verity
++			start = strstr(buf, FSVERITY_TAG);
++			if (start)
++			{
++				tar_fsverity_free(t->th_buf.fsverity);
++				t->th_buf.fsverity = NULL;
++				if (tar_fsverity_parse(start + FSVERITY_TAG_LEN, &t->th_buf.fsverity) != 0)
++					LOG("    th_read(): invalid fs-verity record\n");
++			}
++			start = strstr(buf, FSVERITY_SIG_TAG);
++			if (start && tar_fsverity_parse_sig(start + FSVERITY_SIG_TAG_LEN, t->th_buf.fsverity) != 0)
++				LOG("    th_read(): invalid fs-verity signature record\n");
++
+ #ifdef USE_FSCRYPT
+ 			start = strstr(buf, FSCRYPT_TAG);
+ 			if (start && start+FSCRYPT_TAG_LEN < buf+len) {
+@@ -437,6 +477,63 @@ th_write_extended(TAR *t, char* buf, uint64_t sz)
+ 	return 0;
+ }
+ 
++/* "<length> <key>=<value>\n", length counting the whole record (POSIX pax) */
++static int
++pax_record(char *out, size_t outlen, const char *key, const char *value)
++{
++	size_t body = 1 + strlen(key) + 1 + strlen(value) + 1;
++	size_t len = body + 1;
++
++	while (body + (size_t)snprintf(NULL, 0, "%zu", len) != len)
++		len = body + (size_t)snprintf(NULL, 0, "%zu", len);
++	if (len >= outlen)
++		return -1;
++	snprintf(out, outlen, "%zu %s=%s\n", len, key, value);
++	return (int)len;
++}
++
++/* fs-verity records, each in an extended header of its own */
++static int
++th_write_fsverity(TAR *t)
++{
++	static const char digits[] = "0123456789abcdef";
++	const struct tar_fsverity *v = t->th_buf.fsverity;
++	char buf[T_BLOCKSIZE], value[T_BLOCKSIZE];
++	unsigned off, j;
++	int len;
++
++	memset(buf, 0, sizeof(buf));
++	if (tar_fsverity_format(v, value, sizeof(value)) < 0
++	    || (len = pax_record(buf, sizeof(buf), FSVERITY_KEY, value)) < 0)
++	{
++		errno = EINVAL;
++		return -1;
++	}
++	if (th_write_extended(t, buf, len))
++		return -1;
++
++	for (off = 0; v->sig != NULL && off < v->sig_size; off += FSVERITY_SIG_CHUNK)
++	{
++		unsigned n = v->sig_size - off < FSVERITY_SIG_CHUNK ? v->sig_size - off : FSVERITY_SIG_CHUNK;
++		char *p = value + snprintf(value, sizeof(value), "%u:", off);
++
++		for (j = 0; j < n; j++)
++		{
++			*p++ = digits[v->sig[off + j] >> 4];
++			*p++ = digits[v->sig[off + j] & 15];
++		}
++		*p = '\0';
++		if ((len = pax_record(buf, sizeof(buf), FSVERITY_SIG_KEY, value)) < 0)
++		{
++			errno = EINVAL;
++			return -1;
++		}
++		if (th_write_extended(t, buf, len))
++			return -1;
++	}
++	return 0;
++}
++
+ /* write a header block */
+ int
+ th_write(TAR *t)
+@@ -554,6 +651,12 @@ th_write(TAR *t)
+ 		th_set_size(t, sz2);
+ 	}
+ 
++	// first, so that the last 'x' header before the entry is the usual one:
++	// GNU tar applies only the last of several
++	if ((t->options & TAR_STORE_FSVERITY) && t->th_buf.fsverity != NULL
++	    && th_write_fsverity(t) != 0)
++		return -1;
++
+ 	memset(buf, 0, T_BLOCKSIZE);
+ 	ptr = buf;
+ 
+diff --git a/libtar/extract.c b/libtar/extract.c
+index 8aac3274..ee66e399 100755
+--- a/libtar/extract.c
++++ b/libtar/extract.c
+@@ -57,12 +57,18 @@ tar_set_file_perms(TAR *t, const char *realname)
+ 	const char *filename;
+ 	char *pn;
+ 
++	const tar_extract_hooks_t *hooks = tar_get_extract_hooks();
++	/* directories: mtime and final mode once everything is extracted */
++	int defer = hooks != NULL && hooks->defer_dir_meta && TH_ISDIR(t);
++
+ 	pn = th_get_pathname(t);
+ 	filename = (realname ? realname : pn);
+ 	mode = th_get_mode(t);
+ 	uid = th_get_uid(t);
+ 	gid = th_get_gid(t);
+ 	ut.modtime = ut.actime = th_get_mtime(t);
++	if (defer)
++		mode |= S_IRWXU;
+ 
+ #ifdef DEBUG
+ 	LOG("tar_set_file_perms(): setting perms: %s (mode %04o, uid %d, gid %d)\n",
+@@ -90,7 +96,7 @@ tar_set_file_perms(TAR *t, const char *realname)
+ 		}
+ 
+ 	/* change access/modification time */
+-	if (!TH_ISSYM(t) && utime(filename, &ut) == -1)
++	if (!TH_ISSYM(t) && !defer && utime(filename, &ut) == -1)
+ 	{
+ #ifdef DEBUG
+ 		perror("utime()");
+@@ -116,6 +122,7 @@ int
+ tar_extract_file(TAR *t, const char *realname, const char *prefix, const int *progress_fd)
+ {
+ 	int i;
++	const tar_extract_hooks_t *hooks;
+ #ifdef LIBTAR_FILE_HASH
+ 	char *lnp;
+ 	char *pn;
+@@ -183,6 +190,10 @@ tar_extract_file(TAR *t, const char *realname, const char *prefix, const int *pr
+ 			fprintf(stderr, "tar_extract_file(): failed to restore posix capabilities to file %s !!!\n", realname);
+ 	}
+ 
++	hooks = tar_get_extract_hooks();
++	if (hooks != NULL && hooks->extracted != NULL)
++		hooks->extracted(hooks->cookie, t, realname);
++
+ #ifdef LIBTAR_FILE_HASH
+ 	pn = th_get_pathname(t);
+ 	pathname_len = strlen(pn) + 1;
+@@ -246,6 +257,19 @@ tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
+ 		     | O_BINARY
+ #endif
+ 		    , 0666);
++	if (fdout == -1 && errno == EPERM)
++	{
++		/* an existing file with fs-verity (or otherwise sealed) can't be
++		   opened for writing; replace it like a new file */
++		if (unlink(filename) == 0)
++			fdout = open(filename, O_WRONLY | O_CREAT | O_TRUNC
++#ifdef O_BINARY
++				     | O_BINARY
++#endif
++				    , 0666);
++		else
++			errno = EPERM;
++	}
+ 	if (fdout == -1)
+ 	{
+ #ifdef DEBUG
+diff --git a/libtar/fsverity.c b/libtar/fsverity.c
+new file mode 100644
+index 00000000..b01252cd
+--- /dev/null
++++ b/libtar/fsverity.c
+@@ -0,0 +1,771 @@
++/*
++**  Copyright (C) 2026 Allenbv
++**
++**  fsverity.c - fs-verity support for libtar (see fsverity.h)
++**
++**  The userspace Merkle tree follows Documentation/filesystems/fsverity.rst
++**  ("File digest computation"): data blocks and then each level's blocks are
++**  hashed, salted with the salt zero-padded to the hash's block size, until a
++**  single block is left, whose hash is the root hash; an empty file has an
++**  all-zero root hash. The file digest is the hash of the fsverity_descriptor
++**  holding the parameters, the file size and the root hash.
++**
++**  Distributed under the same terms as the rest of libtar, see the
++**  COPYRIGHT file in this directory.
++*/
++
++#include <internal.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <linux/fs.h>
++#include <linux/fsverity.h>
++
++#include <openssl/sha.h>
++
++#include "fsverity.h"
++
++#ifndef FS_VERITY_FL
++#define FS_VERITY_FL 0x00100000
++#endif
++#ifndef FS_VERITY_HASH_ALG_SHA256
++#define FS_VERITY_HASH_ALG_SHA256 1
++#endif
++#ifndef FS_VERITY_HASH_ALG_SHA512
++#define FS_VERITY_HASH_ALG_SHA512 2
++#endif
++/* kernel >= 5.12; older headers lack it, older kernels answer ENOTTY */
++#ifndef FS_IOC_READ_VERITY_METADATA
++#define FS_VERITY_METADATA_TYPE_DESCRIPTOR 2
++#define FS_VERITY_METADATA_TYPE_SIGNATURE 3
++struct fsverity_read_metadata_arg {
++	__u64 metadata_type;
++	__u64 offset;
++	__u64 length;
++	__u64 buf_ptr;
++	__u64 __reserved;
++};
++#define FS_IOC_READ_VERITY_METADATA _IOWR('f', 135, struct fsverity_read_metadata_arg)
++#endif
++
++/* struct fsverity_descriptor, as hashed for the file digest */
++#define DESCRIPTOR_SIZE 256
++
++#define IO_SIZE (1024 * 1024)
++
++struct hash_ctx
++{
++	unsigned alg;
++	union {
++		SHA256_CTX sha256;
++		SHA512_CTX sha512;
++	} u;
++};
++
++unsigned
++tar_fsverity_digest_size(unsigned hash_algorithm)
++{
++	switch (hash_algorithm)
++	{
++	case FS_VERITY_HASH_ALG_SHA256:
++		return SHA256_DIGEST_LENGTH;
++	case FS_VERITY_HASH_ALG_SHA512:
++		return SHA512_DIGEST_LENGTH;
++	}
++	return 0;
++}
++
++static unsigned
++hash_block_size(unsigned alg)
++{
++	return alg == FS_VERITY_HASH_ALG_SHA512 ? SHA512_CBLOCK : SHA256_CBLOCK;
++}
++
++static void
++hash_init(struct hash_ctx *c, unsigned alg)
++{
++	c->alg = alg;
++	if (alg == FS_VERITY_HASH_ALG_SHA512)
++		SHA512_Init(&c->u.sha512);
++	else
++		SHA256_Init(&c->u.sha256);
++}
++
++static void
++hash_update(struct hash_ctx *c, const void *data, size_t len)
++{
++	if (c->alg == FS_VERITY_HASH_ALG_SHA512)
++		SHA512_Update(&c->u.sha512, data, len);
++	else
++		SHA256_Update(&c->u.sha256, data, len);
++}
++
++static void
++hash_final(struct hash_ctx *c, unsigned char *out)
++{
++	if (c->alg == FS_VERITY_HASH_ALG_SHA512)
++		SHA512_Final(out, &c->u.sha512);
++	else
++		SHA256_Final(out, &c->u.sha256);
++}
++
++/* hash of one Merkle tree block; *salted already holds the padded salt */
++static void
++hash_tree_block(const struct hash_ctx *salted, const unsigned char *block,
++		size_t block_size, unsigned char *out)
++{
++	struct hash_ctx c = *salted;
++
++	hash_update(&c, block, block_size);
++	hash_final(&c, out);
++}
++
++int
++tar_fsverity_descriptor_digest(unsigned hash_algorithm, unsigned log_blocksize,
++			       const unsigned char *salt, unsigned salt_size,
++			       uint64_t data_size, const unsigned char *root_hash,
++			       unsigned char *digest)
++{
++	unsigned char desc[DESCRIPTOR_SIZE];
++	unsigned dsize = tar_fsverity_digest_size(hash_algorithm);
++	struct hash_ctx c;
++	int i;
++
++	if (dsize == 0 || salt_size > TAR_FSVERITY_MAX_SALT)
++	{
++		errno = EINVAL;
++		return -1;
++	}
++	/* version, hash_algorithm, log_blocksize, salt_size, sig_size (0 when
++	   hashed), data_size (le64), root_hash[64], salt[32], reserved */
++	memset(desc, 0, sizeof(desc));
++	desc[0] = 1;
++	desc[1] = (unsigned char)hash_algorithm;
++	desc[2] = (unsigned char)log_blocksize;
++	desc[3] = (unsigned char)salt_size;
++	for (i = 0; i < 8; i++)
++		desc[8 + i] = (unsigned char)(data_size >> (8 * i));
++	memcpy(desc + 16, root_hash, dsize);
++	if (salt_size)
++		memcpy(desc + 16 + 64, salt, salt_size);
++	hash_init(&c, hash_algorithm);
++	hash_update(&c, desc, sizeof(desc));
++	hash_final(&c, digest);
++	return 0;
++}
++
++int
++tar_fsverity_compute(int fd, unsigned hash_algorithm, unsigned log_blocksize,
++		     const unsigned char *salt, unsigned salt_size,
++		     unsigned char *root_hash, unsigned char *digest,
++		     uint64_t *data_size)
++{
++	unsigned dsize = tar_fsverity_digest_size(hash_algorithm);
++	size_t block_size, hashes_per_block, n, i;
++	unsigned char *io = NULL, *level = NULL, *next = NULL, *block = NULL;
++	unsigned char root[TAR_FSVERITY_MAX_DIGEST];
++	unsigned char padded_salt[SHA512_CBLOCK];
++	struct hash_ctx salted;
++	struct stat st;
++	uint64_t size, off;
++	int rv = -1;
++
++	if (dsize == 0 || log_blocksize < 10 || log_blocksize > 16
++	    || salt_size > TAR_FSVERITY_MAX_SALT)
++	{
++		errno = EINVAL;
++		return -1;
++	}
++	block_size = (size_t)1 << log_blocksize;
++	hashes_per_block = block_size / dsize;
++	if (fstat(fd, &st) != 0)
++		return -1;
++	size = (uint64_t)st.st_size;
++
++	hash_init(&salted, hash_algorithm);
++	if (salt_size)
++	{
++		unsigned hbs = hash_block_size(hash_algorithm);
++
++		memset(padded_salt, 0, sizeof(padded_salt));
++		memcpy(padded_salt, salt, salt_size);
++		hash_update(&salted, padded_salt, ((salt_size + hbs - 1) / hbs) * hbs);
++	}
++
++	memset(root, 0, sizeof(root));
++	if (size > 0)
++	{
++		n = (size_t)((size + block_size - 1) >> log_blocksize);
++		io = (unsigned char *)malloc(IO_SIZE > block_size ? IO_SIZE : block_size);
++		level = (unsigned char *)malloc(n * dsize);
++		block = (unsigned char *)malloc(block_size);
++		if (io == NULL || level == NULL || block == NULL)
++			goto out;
++
++		/* hashes of the data blocks; the last one is zero-padded */
++		for (off = 0, i = 0; off < size; )
++		{
++			size_t want = size - off > IO_SIZE ? IO_SIZE : (size_t)(size - off);
++			size_t got = 0, b;
++
++			while (got < want)
++			{
++				ssize_t r = pread(fd, io + got, want - got, (off_t)(off + got));
++				if (r < 0 && errno == EINTR)
++					continue;
++				if (r <= 0)
++				{
++					if (r == 0)
++						errno = EIO;	/* file shrank */
++					goto out;
++				}
++				got += (size_t)r;
++			}
++			for (b = 0; b < want; b += block_size, i++)
++			{
++				if (want - b >= block_size)
++					hash_tree_block(&salted, io + b, block_size, level + i * dsize);
++				else
++				{
++					memset(block, 0, block_size);
++					memcpy(block, io + b, want - b);
++					hash_tree_block(&salted, block, block_size, level + i * dsize);
++				}
++			}
++			off += want;
++		}
++
++		/* one level up at a time, until a single block is left */
++		while (n > 1)
++		{
++			size_t m = (n + hashes_per_block - 1) / hashes_per_block;
++
++			next = (unsigned char *)malloc(m * dsize);
++			if (next == NULL)
++				goto out;
++			for (i = 0; i < m; i++)
++			{
++				size_t first = i * hashes_per_block;
++				size_t count = n - first < hashes_per_block ? n - first : hashes_per_block;
++
++				memset(block, 0, block_size);
++				memcpy(block, level + first * dsize, count * dsize);
++				hash_tree_block(&salted, block, block_size, next + i * dsize);
++			}
++			free(level);
++			level = next;
++			next = NULL;
++			n = m;
++		}
++		memcpy(root, level, dsize);
++	}
++
++	if (root_hash)
++		memcpy(root_hash, root, dsize);
++	if (digest && tar_fsverity_descriptor_digest(hash_algorithm, log_blocksize,
++						     salt, salt_size, size, root, digest) != 0)
++		goto out;
++	if (data_size)
++		*data_size = size;
++	rv = 0;
++out:
++	free(io);
++	free(level);
++	free(next);
++	free(block);
++	return rv;
++}
++
++int
++tar_fsverity_measure(int fd, unsigned *hash_algorithm, unsigned char *digest,
++		     unsigned *digest_size)
++{
++	union {
++		struct fsverity_digest d;
++		unsigned char raw[sizeof(struct fsverity_digest) + TAR_FSVERITY_MAX_DIGEST];
++	} m;
++
++	memset(&m, 0, sizeof(m));
++	m.d.digest_size = TAR_FSVERITY_MAX_DIGEST;
++	if (ioctl(fd, FS_IOC_MEASURE_VERITY, &m.d) != 0)
++		return -1;
++	if (m.d.digest_size == 0 || m.d.digest_size > TAR_FSVERITY_MAX_DIGEST)
++	{
++		errno = EOVERFLOW;
++		return -1;
++	}
++	*hash_algorithm = m.d.digest_algorithm;
++	*digest_size = m.d.digest_size;
++	memcpy(digest, m.d.digest, m.d.digest_size);
++	return 0;
++}
++
++static int
++fd_has_verity(int fd)
++{
++	int flags = 0;
++
++	/* the kernel reads and writes an int despite the _IOR(long) */
++	if (ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0)
++		return 0;
++	return (flags & FS_VERITY_FL) != 0;
++}
++
++int
++tar_fsverity_is_enabled(const char *path)
++{
++	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++	int rv;
++
++	if (fd < 0)
++		return 0;
++	rv = fd_has_verity(fd);
++	close(fd);
++	return rv;
++}
++
++static int
++log2_of(size_t v)
++{
++	int l = 0;
++
++	while (((size_t)1 << l) < v)
++		l++;
++	return ((size_t)1 << l) == v ? l : -1;
++}
++
++int
++tar_fsverity_get(const char *path, struct tar_fsverity **out)
++{
++	int fd, rv, saved;
++
++	*out = NULL;
++	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++	if (fd < 0)
++		return errno == ENOKEY ? 0 : -1;	/* append.c skips ENOKEY files */
++	rv = tar_fsverity_get_fd(fd, path, out);
++	saved = errno;
++	close(fd);
++	errno = saved;
++	return rv;
++}
++
++int
++tar_fsverity_get_fd(int fd, const char *path, struct tar_fsverity **out)
++{
++	struct tar_fsverity *v;
++	struct fsverity_read_metadata_arg arg;
++	unsigned char desc[DESCRIPTOR_SIZE];
++	unsigned alg;
++	int saved;
++
++	*out = NULL;
++	if (!fd_has_verity(fd))
++		return 0;
++
++	v = (struct tar_fsverity *)calloc(1, sizeof(*v));
++	if (v == NULL)
++		goto fail;
++	if (tar_fsverity_measure(fd, &alg, v->digest, &v->digest_size) != 0)
++	{
++		LOG("fs-verity: unable to measure '%s': %s\n", path, strerror(errno));
++		goto fail;
++	}
++	v->hash_algorithm = alg;
++
++	/* the parameters it was enabled with: the descriptor, then the builtin
++	   signature if there is one */
++	memset(&arg, 0, sizeof(arg));
++	memset(desc, 0, sizeof(desc));
++	arg.metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR;
++	arg.length = sizeof(desc);
++	arg.buf_ptr = (uintptr_t)desc;
++	if (ioctl(fd, FS_IOC_READ_VERITY_METADATA, &arg) >= 16)
++	{
++		v->log_blocksize = desc[2];
++		v->salt_size = desc[3];
++		if (desc[1] != alg || v->salt_size > TAR_FSVERITY_MAX_SALT)
++		{
++			LOG("fs-verity: unexpected descriptor of '%s' (algorithm %u, salt %u)\n",
++			    path, desc[1], v->salt_size);
++			v->salt_size = 0;
++			v->params = TAR_FSVERITY_PARAMS_UNKNOWN;
++		}
++		else
++		{
++			memcpy(v->salt, desc + 16 + 64, v->salt_size);
++			v->params = TAR_FSVERITY_PARAMS_KERNEL;
++		}
++
++		v->sig = (unsigned char *)malloc(TAR_FSVERITY_MAX_SIG);
++		if (v->sig == NULL)
++			goto fail;
++		memset(&arg, 0, sizeof(arg));
++		arg.metadata_type = FS_VERITY_METADATA_TYPE_SIGNATURE;
++		arg.length = TAR_FSVERITY_MAX_SIG;
++		arg.buf_ptr = (uintptr_t)v->sig;
++		int r = ioctl(fd, FS_IOC_READ_VERITY_METADATA, &arg);
++		if (r > 0)
++			v->sig_size = v->sig_have = (unsigned)r;
++		else
++		{
++			if (r < 0 && errno != ENODATA)
++				LOG("fs-verity: unable to read the signature of '%s': %s\n",
++				    path, strerror(errno));
++			free(v->sig);
++			v->sig = NULL;
++		}
++	}
++	else
++	{
++		/* kernel < 5.12: the parameters Android and fsverity-utils use by
++		   default (block size = page size, no salt) are recorded only if
++		   they give the digest the kernel measured */
++		unsigned char digest[TAR_FSVERITY_MAX_DIGEST];
++		int lbs = log2_of((size_t)sysconf(_SC_PAGESIZE));
++
++		LOG("fs-verity: FS_IOC_READ_VERITY_METADATA unavailable (%s), deriving the parameters of '%s'\n",
++		    strerror(errno), path);
++		v->log_blocksize = lbs > 0 ? (unsigned)lbs : 12;
++		if (tar_fsverity_compute(fd, alg, v->log_blocksize, NULL, 0, NULL, digest, NULL) == 0
++		    && memcmp(digest, v->digest, v->digest_size) == 0)
++			v->params = TAR_FSVERITY_PARAMS_DERIVED;
++		else
++		{
++			LOG("fs-verity: unknown parameters for '%s', it can't be restored with fs-verity\n", path);
++			v->params = TAR_FSVERITY_PARAMS_UNKNOWN;
++		}
++	}
++	*out = v;
++	return 0;
++
++fail:
++	saved = errno;
++	tar_fsverity_free(v);
++	errno = saved;
++	return -1;
++}
++
++void
++tar_fsverity_free(struct tar_fsverity *v)
++{
++	if (v == NULL)
++		return;
++	free(v->sig);
++	free(v);
++}
++
++struct tar_fsverity *
++tar_fsverity_dup(const struct tar_fsverity *v)
++{
++	struct tar_fsverity *d = (struct tar_fsverity *)malloc(sizeof(*d));
++
++	if (d == NULL)
++		return NULL;
++	*d = *v;
++	d->sig = NULL;
++	if (v->sig != NULL && v->sig_size > 0)
++	{
++		d->sig = (unsigned char *)malloc(v->sig_size);
++		if (d->sig == NULL)
++		{
++			free(d);
++			return NULL;
++		}
++		memcpy(d->sig, v->sig, v->sig_size);
++	}
++	return d;
++}
++
++int
++tar_fsverity_usable(const struct tar_fsverity *v)
++{
++	return v != NULL && v->params != TAR_FSVERITY_PARAMS_UNKNOWN
++		&& tar_fsverity_digest_size(v->hash_algorithm) == v->digest_size
++		&& v->log_blocksize >= 10 && v->log_blocksize <= 16
++		&& v->sig_have == v->sig_size && (v->sig_size == 0 || v->sig != NULL);
++}
++
++int
++tar_fsverity_enable(const char *path, const struct tar_fsverity *v)
++{
++	struct fsverity_enable_arg arg;
++	unsigned char digest[TAR_FSVERITY_MAX_DIGEST];
++	struct stat before, after;
++	unsigned alg, size;
++	int fd, saved;
++
++	if (!tar_fsverity_usable(v))
++	{
++		errno = EINVAL;
++		return -1;
++	}
++	/* read-only, and nothing else may have it open for writing (ETXTBSY) */
++	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++	if (fd < 0)
++		return -1;
++	memset(&arg, 0, sizeof(arg));
++	arg.version = 1;
++	arg.hash_algorithm = v->hash_algorithm;
++	arg.block_size = 1U << v->log_blocksize;
++	arg.salt_size = v->salt_size;
++	arg.salt_ptr = (uintptr_t)v->salt;
++	arg.sig_size = v->sig_size;
++	arg.sig_ptr = (uintptr_t)v->sig;
++	if (fstat(fd, &before) != 0)
++		goto fail;
++	if (ioctl(fd, FS_IOC_ENABLE_VERITY, &arg) != 0 && errno != EEXIST)
++		goto fail;
++	/* some file systems (ext4) update the mtime while writing the Merkle
++	   tree; the file keeps the times it had */
++	if (fstat(fd, &after) == 0
++	    && (after.st_mtim.tv_sec != before.st_mtim.tv_sec || after.st_mtim.tv_nsec != before.st_mtim.tv_nsec
++		|| after.st_atim.tv_sec != before.st_atim.tv_sec || after.st_atim.tv_nsec != before.st_atim.tv_nsec))
++	{
++		struct timespec times[2];
++
++		times[0] = before.st_atim;
++		times[1] = before.st_mtim;
++		if (futimens(fd, times) != 0)
++			LOG("fs-verity: unable to keep the times of '%s': %s\n", path, strerror(errno));
++	}
++	if (tar_fsverity_measure(fd, &alg, digest, &size) != 0)
++		goto fail;
++	close(fd);
++	if (alg != v->hash_algorithm || size != v->digest_size
++	    || memcmp(digest, v->digest, size) != 0)
++	{
++		errno = EBADMSG;
++		return -1;
++	}
++	return 0;
++
++fail:
++	saved = errno;
++	close(fd);
++	errno = saved;
++	return -1;
++}
++
++/* little-endian readers for the v4 signature */
++static int
++read_le32(const unsigned char **p, const unsigned char *end, uint32_t *out)
++{
++	if (end - *p < 4)
++		return -1;
++	*out = (uint32_t)(*p)[0] | (uint32_t)(*p)[1] << 8
++		| (uint32_t)(*p)[2] << 16 | (uint32_t)(*p)[3] << 24;
++	*p += 4;
++	return 0;
++}
++
++static int
++read_sized(const unsigned char **p, const unsigned char *end, unsigned char *out,
++	   unsigned max, unsigned *len)
++{
++	uint32_t n;
++
++	if (read_le32(p, end, &n) != 0 || n > max || (uint32_t)(end - *p) < n)
++		return -1;
++	memcpy(out, *p, n);
++	*p += n;
++	*len = n;
++	return 0;
++}
++
++int
++tar_idsig_read_hashing(const char *path, struct tar_idsig_hashing *h)
++{
++	/* int32 version; sized_bytes hashing_info { int32 hash_algorithm;
++	   int8 log2_blocksize; sized_bytes salt; sized_bytes raw_root_hash }; ... */
++	unsigned char buf[512];
++	const unsigned char *p = buf, *end, *hend;
++	uint32_t version, hlen, alg;
++	ssize_t got;
++	int fd;
++
++	memset(h, 0, sizeof(*h));
++	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++	if (fd < 0)
++		return -1;
++	got = read(fd, buf, sizeof(buf));
++	close(fd);
++	if (got < 0)
++		return -1;
++	end = buf + got;
++	if (read_le32(&p, end, &version) != 0 || read_le32(&p, end, &hlen) != 0
++	    || hlen > (uint32_t)(end - p))
++		goto bad;
++	hend = p + hlen;
++	if (read_le32(&p, hend, &alg) != 0 || hend - p < 1)
++		goto bad;
++	h->version = version;
++	h->hash_algorithm = alg;
++	h->log_blocksize = *p++;
++	if (read_sized(&p, hend, h->salt, TAR_FSVERITY_MAX_SALT, &h->salt_size) != 0
++	    || read_sized(&p, hend, h->root_hash, TAR_FSVERITY_MAX_DIGEST, &h->root_hash_size) != 0)
++		goto bad;
++	return 0;
++bad:
++	errno = EINVAL;
++	return -1;
++}
++
++static void
++to_hex(const unsigned char *in, unsigned len, char *out)
++{
++	static const char digits[] = "0123456789abcdef";
++	unsigned i;
++
++	for (i = 0; i < len; i++)
++	{
++		out[2 * i] = digits[in[i] >> 4];
++		out[2 * i + 1] = digits[in[i] & 15];
++	}
++	out[2 * len] = '\0';
++}
++
++static int
++hex_val(char c)
++{
++	if (c >= '0' && c <= '9')
++		return c - '0';
++	if (c >= 'a' && c <= 'f')
++		return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F')
++		return c - 'A' + 10;
++	return -1;
++}
++
++/* hex digits up to the next ':' / '\n' / NUL into out (at most max bytes) */
++static int
++from_hex(const char **s, unsigned char *out, unsigned max, unsigned *len)
++{
++	const char *p = *s;
++	unsigned n = 0;
++
++	if (*p == '-')
++	{
++		*len = 0;
++		*s = p + 1;
++		return 0;
++	}
++	while (*p && *p != ':' && *p != '\n')
++	{
++		int hi = hex_val(p[0]), lo;
++
++		if (hi < 0 || (lo = hex_val(p[1])) < 0 || n >= max)
++			return -1;
++		out[n++] = (unsigned char)(hi << 4 | lo);
++		p += 2;
++	}
++	*len = n;
++	*s = p;
++	return 0;
++}
++
++static int
++read_uint(const char **s, unsigned long *out)
++{
++	char *end;
++
++	errno = 0;
++	*out = strtoul(*s, &end, 10);
++	if (end == *s || errno != 0)
++		return -1;
++	*s = end;
++	return 0;
++}
++
++static int
++expect(const char **s, char c)
++{
++	if (**s != c)
++		return -1;
++	(*s)++;
++	return 0;
++}
++
++/* "1:<alg>:<log2 block size>:<salt hex|->:<digest hex>:<signature size>:<k|d|u>" */
++int
++tar_fsverity_format(const struct tar_fsverity *v, char *out, size_t outlen)
++{
++	char salt[2 * TAR_FSVERITY_MAX_SALT + 1], digest[2 * TAR_FSVERITY_MAX_DIGEST + 1];
++	int n;
++
++	if (v->salt_size)
++		to_hex(v->salt, v->salt_size, salt);
++	else
++		strcpy(salt, "-");
++	to_hex(v->digest, v->digest_size, digest);
++	n = snprintf(out, outlen, "1:%u:%u:%s:%s:%u:%c", v->hash_algorithm, v->log_blocksize,
++		     salt, digest, v->sig_size,
++		     v->params == TAR_FSVERITY_PARAMS_KERNEL ? 'k'
++		     : v->params == TAR_FSVERITY_PARAMS_DERIVED ? 'd' : 'u');
++	return n < 0 || (size_t)n >= outlen ? -1 : n;
++}
++
++int
++tar_fsverity_parse(const char *value, struct tar_fsverity **out)
++{
++	struct tar_fsverity *v;
++	const char *p = value;
++	unsigned long version, alg, lbs, sig;
++
++	*out = NULL;
++	v = (struct tar_fsverity *)calloc(1, sizeof(*v));
++	if (v == NULL)
++		return -1;
++	if (read_uint(&p, &version) != 0 || version != 1 || expect(&p, ':')
++	    || read_uint(&p, &alg) != 0 || expect(&p, ':')
++	    || read_uint(&p, &lbs) != 0 || expect(&p, ':')
++	    || from_hex(&p, v->salt, TAR_FSVERITY_MAX_SALT, &v->salt_size) || expect(&p, ':')
++	    || from_hex(&p, v->digest, TAR_FSVERITY_MAX_DIGEST, &v->digest_size) || expect(&p, ':')
++	    || read_uint(&p, &sig) != 0 || sig > TAR_FSVERITY_MAX_SIG || expect(&p, ':'))
++	{
++		free(v);
++		errno = EINVAL;
++		return -1;
++	}
++	v->hash_algorithm = (unsigned)alg;
++	v->log_blocksize = (unsigned)lbs;
++	v->sig_size = (unsigned)sig;
++	v->params = *p == 'k' ? TAR_FSVERITY_PARAMS_KERNEL
++		: *p == 'd' ? TAR_FSVERITY_PARAMS_DERIVED : TAR_FSVERITY_PARAMS_UNKNOWN;
++	if (v->sig_size)
++	{
++		v->sig = (unsigned char *)calloc(1, v->sig_size);
++		if (v->sig == NULL)
++		{
++			free(v);
++			return -1;
++		}
++	}
++	*out = v;
++	return 0;
++}
++
++/* "<offset>:<hex>", the pieces of the signature in order */
++int
++tar_fsverity_parse_sig(const char *value, struct tar_fsverity *v)
++{
++	const char *p = value;
++	unsigned long off;
++	unsigned len;
++
++	if (v == NULL || v->sig == NULL || read_uint(&p, &off) != 0 || expect(&p, ':')
++	    || off != v->sig_have || off > v->sig_size
++	    || from_hex(&p, v->sig + off, v->sig_size - (unsigned)off, &len) != 0)
++	{
++		errno = EINVAL;
++		return -1;
++	}
++	v->sig_have += len;
++	return 0;
++}
+diff --git a/libtar/fsverity.h b/libtar/fsverity.h
+new file mode 100644
+index 00000000..be720a8e
+--- /dev/null
++++ b/libtar/fsverity.h
+@@ -0,0 +1,121 @@
++/*
++**  Copyright (C) 2026 Allenbv
++**
++**  fsverity.h - fs-verity support for libtar
++**
++**  fs-verity is an inode flag plus a Merkle tree the file system keeps
++**  outside the file contents, so a tar archive cannot carry it the way it
++**  carries data or xattrs. libtar records, for every regular file that has
++**  it, the parameters it was enabled with and the file's fs-verity digest
++**  (an extended header record, see block.c); the restore enables it again
++**  with exactly those parameters once the file has been written and closed,
++**  and checks that the kernel measures the same digest.
++**
++**  Kernel interface: Documentation/filesystems/fsverity.rst,
++**  include/uapi/linux/fsverity.h.
++**
++**  Distributed under the same terms as the rest of libtar, see the
++**  COPYRIGHT file in this directory.
++*/
++
++#ifndef LIBTAR_FSVERITY_H
++#define LIBTAR_FSVERITY_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C"
++{
++#endif
++
++#define TAR_FSVERITY_MAX_DIGEST		64	/* SHA-512 */
++#define TAR_FSVERITY_MAX_SALT		32	/* fsverity_descriptor.salt */
++#define TAR_FSVERITY_MAX_SIG		16128	/* FS_VERITY_MAX_SIGNATURE_SIZE */
++
++/* how the parameters of a record were obtained */
++#define TAR_FSVERITY_PARAMS_UNKNOWN	0	/* digest only: the file can't be set up the same way */
++#define TAR_FSVERITY_PARAMS_KERNEL	1	/* FS_IOC_READ_VERITY_METADATA */
++#define TAR_FSVERITY_PARAMS_DERIVED	2	/* recomputed digest equals the measured one */
++
++struct tar_fsverity
++{
++	unsigned hash_algorithm;		/* FS_VERITY_HASH_ALG_* */
++	unsigned log_blocksize;			/* log2 of the Merkle tree block size */
++	unsigned salt_size;
++	unsigned char salt[TAR_FSVERITY_MAX_SALT];
++	unsigned digest_size;
++	unsigned char digest[TAR_FSVERITY_MAX_DIGEST];	/* fs-verity file digest */
++	int params;				/* TAR_FSVERITY_PARAMS_* */
++	unsigned sig_size;			/* builtin signature, 0 if none */
++	unsigned sig_have;			/* bytes of it read from the archive */
++	unsigned char *sig;
++};
++
++/* Reads the fs-verity state of path. Returns 0 and *out = NULL if the file
++   has no fs-verity, 0 and a new record in *out if it has, -1 on error. */
++int tar_fsverity_get(const char *path, struct tar_fsverity **out);
++/* the same for a file already open for reading (path for messages) */
++int tar_fsverity_get_fd(int fd, const char *path, struct tar_fsverity **out);
++
++void tar_fsverity_free(struct tar_fsverity *v);
++struct tar_fsverity *tar_fsverity_dup(const struct tar_fsverity *v);
++
++/* non-zero if a record read from an archive can be used to enable fs-verity */
++int tar_fsverity_usable(const struct tar_fsverity *v);
++
++/* Digest size of an FS_VERITY_HASH_ALG_*, 0 if unsupported. */
++unsigned tar_fsverity_digest_size(unsigned hash_algorithm);
++
++/* Computes in userspace what the kernel would for fd's contents with these
++   parameters: the Merkle tree root hash and the fs-verity file digest (each
++   tar_fsverity_digest_size() bytes; either pointer may be NULL). */
++int tar_fsverity_compute(int fd, unsigned hash_algorithm, unsigned log_blocksize,
++                         const unsigned char *salt, unsigned salt_size,
++                         unsigned char *root_hash, unsigned char *digest,
++                         uint64_t *data_size);
++
++/* The fs-verity file digest of a file of data_size bytes whose Merkle tree
++   root hash is root_hash (the hash of the fsverity_descriptor). */
++int tar_fsverity_descriptor_digest(unsigned hash_algorithm, unsigned log_blocksize,
++                                   const unsigned char *salt, unsigned salt_size,
++                                   uint64_t data_size, const unsigned char *root_hash,
++                                   unsigned char *digest);
++
++/* FS_IOC_MEASURE_VERITY. Returns 0, or -1 with errno set. */
++int tar_fsverity_measure(int fd, unsigned *hash_algorithm, unsigned char *digest,
++                         unsigned *digest_size);
++
++/* Enables fs-verity on path with the parameters of v (FS_IOC_ENABLE_VERITY;
++   a file that already has it is accepted) and measures it. Returns 0 if the
++   kernel measures v's digest, -1 with errno set otherwise; a measured digest
++   that differs gives EBADMSG. */
++int tar_fsverity_enable(const char *path, const struct tar_fsverity *v);
++
++/* non-zero if path is a file with fs-verity (FS_VERITY_FL) */
++int tar_fsverity_is_enabled(const char *path);
++
++/* The hashing parameters of an APK Signature Scheme v4 file ("<apk>.idsig",
++   source.android.com/docs/security/features/apksigning/v4). Returns 0 or -1. */
++struct tar_idsig_hashing
++{
++	unsigned version;
++	unsigned hash_algorithm;		/* 1 = SHA-256 */
++	unsigned log_blocksize;
++	unsigned salt_size;
++	unsigned char salt[TAR_FSVERITY_MAX_SALT];
++	unsigned root_hash_size;
++	unsigned char root_hash[TAR_FSVERITY_MAX_DIGEST];
++};
++int tar_idsig_read_hashing(const char *path, struct tar_idsig_hashing *h);
++
++/* Archive record values (block.c); both return the length written, or -1. */
++int tar_fsverity_format(const struct tar_fsverity *v, char *out, size_t outlen);
++int tar_fsverity_parse(const char *value, struct tar_fsverity **out);
++int tar_fsverity_parse_sig(const char *value, struct tar_fsverity *v);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ! LIBTAR_FSVERITY_H */
+diff --git a/libtar/handle.c b/libtar/handle.c
+index a26c094c..13b5fa2b 100644
+--- a/libtar/handle.c
++++ b/libtar/handle.c
+@@ -124,6 +124,7 @@ tar_close(TAR *t)
+ 					: (libtar_freefunc_t)tar_dev_free));
+ 	if (t->th_pathname != NULL)
+ 		free(t->th_pathname);
++	tar_fsverity_free(t->th_buf.fsverity);
+ 	free(t);
+ 
+ 	return i;
+diff --git a/libtar/libtar.h b/libtar/libtar.h
+index f26d9bbb..a44d8caa 100755
+--- a/libtar/libtar.h
++++ b/libtar/libtar.h
+@@ -19,6 +19,7 @@
+ #include "tar.h"
+ 
+ #include "libtar_listhash.h"
++#include "fsverity.h"
+ 
+ #ifdef USE_FSCRYPT
+ #include "fscrypt_policy.h"
+@@ -85,6 +86,7 @@ struct tar_header
+ 	int has_user_default;
+ 	int has_user_cache;
+ 	int has_user_code_cache;
++	struct tar_fsverity *fsverity;	/* regular file with fs-verity */
+ };
+ 
+ 
+@@ -130,6 +132,31 @@ typedef struct
+ 	void (*end)(void *cookie, TAR *t, const char *realname, int changed);
+ 	void *cookie;
+ }
++tar_content_hooks_t;
++
++/* NULL: no callbacks (the default) */
++void tar_set_content_hooks(const tar_content_hooks_t *hooks);
++const tar_content_hooks_t *tar_get_content_hooks(void);
++
++/* Optional callbacks, per thread, while tar_extract_file() extracts:
++   extracted is called after every entry that was extracted successfully
++   (with its header still in t->th_buf). With defer_dir_meta set, directories
++   are left writable by their owner and their mtime is not set, since
++   extracting their contents would change it again: like GNU tar's
++   delayed_set_stat, the caller applies mode and times once everything has
++   been extracted. */
++typedef struct
++{
++	void (*extracted)(void *cookie, TAR *t, const char *realname);
++	int defer_dir_meta;
++	void *cookie;
++}
++tar_extract_hooks_t;
++
++/* NULL: no callbacks (the default) */
++void tar_set_extract_hooks(const tar_extract_hooks_t *hooks);
++const tar_extract_hooks_t *tar_get_extract_hooks(void);
++
+ /* constant values for the TAR options field */
+ #define TAR_GNU			 1	/* use GNU extensions */
+ #define TAR_VERBOSE		 2	/* output file info to stdout */
+@@ -147,6 +174,7 @@ typedef struct
+ 
+ #define TAR_STORE_POSIX_CAP	1024	/* store posix file capabilities */
+ #define TAR_STORE_ANDROID_USER_XATTR	2048	/* store android user.* xattr */
++#define TAR_STORE_FSVERITY	4096	/* store fs-verity parameters and digest */
+ 
+ /* this is obsolete - it's here for backwards-compatibility only */
+ #define TAR_IGNORE_MAGIC	0
+diff --git a/libtar/util.c b/libtar/util.c
+index 414b58b6..1e7adff9 100644
+--- a/libtar/util.c
++++ b/libtar/util.c
+@@ -60,6 +60,14 @@ tar_set_extract_hooks(const tar_extract_hooks_t *hooks)
+ 	extract_hooks = hooks;
+ }
+ 
++
++const tar_extract_hooks_t *
++tar_get_extract_hooks(void)
++{
++	return extract_hooks;
++}
++
++
+ ssize_t
+ tar_read_fully(readfunc_t readfunc, int fd, void *buf, size_t len)
+ {

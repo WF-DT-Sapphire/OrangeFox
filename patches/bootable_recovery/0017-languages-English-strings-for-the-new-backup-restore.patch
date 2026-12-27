@@ -1,0 +1,61 @@
+From 5180f491372edfaf688a2e5e620aacaae4be9a45 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:46:00 +0000
+Subject: [PATCH 17/19] languages: English strings for the new backup/restore
+ messages
+
+---
+ gui/theme/common/languages/en.xml | 40 +++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/gui/theme/common/languages/en.xml b/gui/theme/common/languages/en.xml
+index 7c64c5a8..158e660f 100644
+--- a/gui/theme/common/languages/en.xml
++++ b/gui/theme/common/languages/en.xml
+@@ -737,6 +737,46 @@
+ 		<string name="generating_digest1" version="2">Generating Digest</string>
+ 		<string name="generating_digest2" version="2"> * Generating Digest...</string>
+ 		<string name="digest_created" version="2"> * Digest created.</string>
++		<!-- backup verification -->
++		<string name="archive_selftest_fail">Self-test of '{1}' failed: {2}</string>
++		<string name="atomic_restore_commit_fail">Unable to commit the restore of /data ({1}): a reboot will bring /data back to how it was before the restore.</string>
++		<string name="atomic_restore_committed">Restore of /data committed.</string>
++		<string name="atomic_restore_failed">The restore failed and /data was not committed: reboot to bring /data back to how it was before the restore. Anything written to /data until then is discarded too.</string>
++		<string name="atomic_restore_on">/data is restored as one transaction: until the restore is committed, a reboot returns /data to its current state.</string>
++		<string name="atomic_restore_start">Disabling F2FS checkpoints on /data (this may take a minute)...</string>
++		<string name="atomic_restore_unavailable">Atomic restore of /data is not possible: {1}. Nothing was wiped; set fox_restore_atomic to 0 to restore without it.</string>
++		<string name="backup_file_missing">Backup file '{1}' not found.</string>
++		<string name="backup_files_changed">{1} files changed while they were backed up (see the log).</string>
++		<string name="digest_missing">Digest file missing for '{1}'.</string>
++		<string name="manifest_error">Unable to use '{1}': {2}</string>
++		<string name="manifest_missing">{1} files of '{2}' are missing from its archives.</string>
++		<string name="no_digest_for">Skipping Digest check for '{1}': backup made without Digest.</string>
++		<string name="no_manifest">No file manifest in '{1}'.</string>
++		<string name="part_after_gap">Archive '{1}' follows a missing archive.</string>
++		<string name="part_missing">Archive '{1}' of this backup is missing.</string>
++		<string name="part_unlisted">Archive '{1}' is not part of this backup.</string>
++		<string name="parts_list_error">Unable to read '{1}'.</string>
++		<string name="restore_files_differ">Restored files of {1} differ from the backup.</string>
++		<string name="fox_incfs_restore">App installed incrementally (IncFS), reinstall it (same version) to use it again: {1}</string>
++		<string name="fox_incfs_backup">App installed incrementally (IncFS): its code is not in the backup, it will need to be reinstalled after a restore: {1}</string>
++		<string name="fox_app_dir_no_apk">App code directory without APK (IncFS mount point or unfinished install); that app will need to be reinstalled: {1}</string>
++		<string name="fox_verity_backup">Files with fs-verity: {1} (kept in the backup)</string>
++		<string name="fox_verity_backup_unknown">fs-verity parameters of '{1}' are unknown: it will be restored without fs-verity</string>
++		<string name="fox_verity_restored">fs-verity restored on {1} files</string>
++		<string name="fox_verity_failed">fs-verity not restored on {1}</string>
++		<string name="fox_idsig_removed">Removed v4 signature {1}. Android will verify that app with its v2/v3 signature.</string>
++		<string name="fox_dirs_meta_failed">Unable to restore the mode or modification time of {1} directories</string>
++		<string name="restore_verify_abort">Backup verification failed: nothing was wiped or restored.</string>
++		<string name="verify_archive_fail">Verification of '{1}' failed: {2}</string>
++		<string name="verify_archives">Verifying {1} archives ({2} MB) with {3} threads...</string>
++		<string name="verify_archives_ok">All {1} archives verified in {2} seconds.</string>
++		<string name="verify_backup_fail">[BACKUP VERIFICATION FAILED]</string>
++		<string name="verify_backup_ok">[BACKUP VERIFIED IN {1} SECONDS]</string>
++		<string name="verify_backup_start">Verifying backup '{1}'...</string>
++		<string name="verify_file_fail">Differs: {1}</string>
++		<string name="verify_files">Comparing {1} files with '{2}'...</string>
++		<string name="verify_files_fail">{1} of {2} files differ from the manifest.</string>
++		<string name="verify_files_ok">All {1} files match the manifest ({2} seconds).</string>
+ 		<string name="digest_error" version="2"> * Digest error!</string>
+ 		<string name="digest_compute_error" version="2"> * Error computing Digest.</string>
+ 		<string name="verifying_digest" version="2">Verifying Digest</string>

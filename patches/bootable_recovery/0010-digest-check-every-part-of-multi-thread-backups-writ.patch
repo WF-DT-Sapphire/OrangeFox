@@ -1,0 +1,410 @@
+From faf5b7e4c8699eb345dad1547441b7b78a4e63f7 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 10/19] digest: check every part of multi-thread backups, write
+ a parts list
+
+Check_Digest() iterated "<name>%03i" from 000 while the file existed: for
+a multi-thread backup it verified win000 and stopped at the missing
+win001, so the archives of threads 1..N were restored unverified. Parts
+numbered >= 100 of a single-thread backup were never checked either, and
+a missing .sha2 was silently accepted.
+
+- Archive_Files()/Archive_Parts_On_Disk(): every part of every thread
+  (win000.., win100.., win0100..)
+- "<backup>.parts" written after a tar backup lists every archive with its
+  size; Check_Parts_List() reports missing, extra, truncated or grown
+  parts and a part after a gap (which a restore would skip silently)
+- when a backup has digests, a missing .sha2 is an error
+- subpartition and OTA-survival digest checks use the right file names
+- 1 MiB read buffer when streaming files to the digest
+
+Backups without a .parts file (stock, older builds) are still accepted;
+the .parts file is ignored by stock restores.
+---
+ partitionmanager.cpp |  19 +++-
+ twrpDigestDriver.cpp | 254 +++++++++++++++++++++++++++++++++++--------
+ twrpDigestDriver.hpp |   8 +-
+ 3 files changed, 234 insertions(+), 47 deletions(-)
+
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index b52a7d49..694ef78f 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -1112,6 +1112,10 @@ bool TWPartitionManager::Backup_Partition(PartitionSettings *part_settings) {
+ 		sync();
+ 		sync();
+ 		string Full_Filename = part_settings->Backup_Folder + "/" + part_settings->Part->Backup_FileName;
++		if (!part_settings->adbbackup && part_settings->Part->Backup_Method == BM_FILES) {
++			if (!twrpDigestDriver::Write_Parts_List(Full_Filename))
++				goto backup_error;
++		}
+ 		if (!part_settings->adbbackup && part_settings->generate_digest) {
+ 			if (!twrpDigestDriver::Make_Digest(Full_Filename))
+ 				goto backup_error;
+@@ -1130,6 +1134,10 @@ bool TWPartitionManager::Backup_Partition(PartitionSettings *part_settings) {
+ 					sync();
+ 					sync();
+ 					string Full_Filename = part_settings->Backup_Folder + "/" + part_settings->Part->Backup_FileName;
++					if (!part_settings->adbbackup && part_settings->Part->Backup_Method == BM_FILES) {
++						if (!twrpDigestDriver::Write_Parts_List(Full_Filename))
++							goto backup_error;
++					}
+ 					if (!part_settings->adbbackup && part_settings->generate_digest) {
+ 						if (!twrpDigestDriver::Make_Digest(Full_Filename)) {
+ 							goto backup_error;
+@@ -1558,8 +1566,9 @@ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 					for (subpart = Partitions.begin(); subpart != Partitions.end(); subpart++) {
+ 						part_settings.Part = *subpart;
+ 						if ((*subpart)->Is_SubPartition && (*subpart)->SubPartition_Of == parentPart->Mount_Point) {
+-							if (check_digest > 0 && !twrpDigestDriver::Check_Digest(Full_Filename))
+-								return false;
++							// the subpartition's own archive (named as Restore_Partition() will), not the parent's
++							string Sub_Filename = part_settings.Backup_Folder + "/" + (*subpart)->Backup_Name + "." + (*subpart)->Current_File_System + ".win";
++							verify_list.push_back(Backup_Archive(Sub_Filename, (*subpart)->Is_File_System((*subpart)->Current_File_System)));
+ 							part_settings.total_restore_size += (*subpart)->Get_Restore_Size(&part_settings);
+ 						}
+ 					}
+@@ -4376,9 +4385,13 @@ int TWPartitionManager::Run_OTA_Survival_Restore(const string & Restore_Name)
+ 			  && (*subpart)->SubPartition_Of ==
+ 			  parentPart->Mount_Point)
+ 			{
++			  string Sub_Filename =
++			    part_settings.Backup_Folder + "/" +
++			    (*subpart)->Backup_Name + "." +
++			    (*subpart)->Current_File_System + ".win";
+ 			  if (check_digest > 0
+ 			      && !twrpDigestDriver::
+-			      Check_Digest(Full_Filename))
++			      Check_Digest(Sub_Filename))
+ 			    return false;
+ 			  part_settings.total_restore_size +=
+ 			    (*subpart)->Get_Restore_Size(&part_settings);
+diff --git a/twrpDigestDriver.cpp b/twrpDigestDriver.cpp
+index a964713f..1afc713f 100755
+--- a/twrpDigestDriver.cpp
++++ b/twrpDigestDriver.cpp
+@@ -17,6 +17,10 @@
+ */
+ 
+ 
++#include <algorithm>
++#include <ctype.h>
++#include <dirent.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <string>
+ #include <unistd.h>
+@@ -34,47 +38,62 @@
+ 
+ std::vector<string> PartFilenames;
+ 
+-bool twrpDigestDriver::Check_File_Digest(const string& Filename) {
+-	twrpDigest *digest;
+-	string digestfile = Filename, file_name = Filename;
+-	string digest_str;
+-	bool use_sha2 = false;
++// Digest file of an archive, in the order Check_File_Digest has always looked
++// for one; empty if there is none.
++string twrpDigestDriver::Find_Digest_File(const string& Filename, bool *use_sha2) {
++	const char *sha_ext[] = { ".sha2", ".sha256" };
++	const char *md5_ext[] = { ".md5", ".md5sum" };
+ 
++	*use_sha2 = false;
+ #ifndef TW_NO_SHA2_LIBRARY
+-
+-	digestfile += ".sha2";
+-	if (TWFunc::Path_Exists(digestfile)) {
+-		digest = new twrpSHA256();
+-		use_sha2 = true;
+-	}
+-	else {
+-		digestfile = Filename + ".sha256";
+-		if (TWFunc::Path_Exists(digestfile)) {
+-			digest = new twrpSHA256();
+-			use_sha2 = true;
+-		} else {
+-			digest = new twrpMD5();
+-			digestfile = Filename + ".md5";
+-			if (!TWFunc::Path_Exists(digestfile)) {
+-				digestfile = Filename + ".md5sum";
+-			}
++	for (size_t i = 0; i < sizeof(sha_ext) / sizeof(sha_ext[0]); i++) {
++		if (TWFunc::Path_Exists(Filename + sha_ext[i])) {
++			*use_sha2 = true;
++			return Filename + sha_ext[i];
+ 		}
+ 	}
+-#else
+-	digest = new twrpMD5();
+-	digestfile = Filename + ".md5";
+-	if (!TWFunc::Path_Exists(digestfile)) {
+-		digestfile = Filename + ".md5sum";
++#endif
++	for (size_t i = 0; i < sizeof(md5_ext) / sizeof(md5_ext[0]); i++) {
++		if (TWFunc::Path_Exists(Filename + md5_ext[i]))
++			return Filename + md5_ext[i];
+ 	}
++	return "";
++}
+ 
+-#endif
++// A backup made with digests has one per archive; a backup made with "skip
++// digest" has none at all.
++bool twrpDigestDriver::Has_Any_Digest(const std::vector<string>& parts) {
++	bool use_sha2;
+ 
+-	if (!TWFunc::Path_Exists(digestfile)) {
+-		delete digest;
++	for (size_t i = 0; i < parts.size(); i++) {
++		if (!Find_Digest_File(parts[i], &use_sha2).empty())
++			return true;
++	}
++	return false;
++}
++
++bool twrpDigestDriver::Check_File_Digest(const string& Filename, bool required) {
++	twrpDigest *digest;
++	string digestfile, file_name = Filename;
++	string digest_str;
++	bool use_sha2 = false;
++
++	digestfile = Find_Digest_File(Filename, &use_sha2);
++	if (digestfile.empty()) {
++		if (required) {
++			// the other archives of this backup have one: it was lost
++			gui_msg(Msg(msg::kError, "digest_missing=Digest file missing for '{1}'.")(Filename));
++			return false;
++		}
+ 		gui_msg(Msg(msg::kWarning, "no_digest=Skipping Digest check: no Digest file found"));
+ 		return true;
+ 	}
+-
++#ifndef TW_NO_SHA2_LIBRARY
++	if (use_sha2)
++		digest = new twrpSHA256();
++	else
++#endif
++		digest = new twrpMD5();
+ 
+ 	if (TWFunc::read_file(digestfile, digest_str) != 0) {
+ 		gui_msg("digest_error=Digest Error!");
+@@ -104,16 +123,157 @@ bool twrpDigestDriver::Check_File_Digest(const string& Filename) {
+ }
+ 
+ bool twrpDigestDriver::Check_Digest(string Full_Filename) {
+-	char split_filename[512];
+-	int index = 0;
+-
+ 	sync();
++	std::vector<string> parts = Archive_Files(Full_Filename);
++	if (parts.empty()) {
++		gui_msg(Msg(msg::kError, "backup_file_missing=Backup file '{1}' not found.")(Full_Filename));
++		return false;
++	}
++	// with digests present, a missing one is an error instead of a skip
++	bool required = Has_Any_Digest(parts);
++	for (size_t i = 0; i < parts.size(); i++) {
++		LOGINFO("split_filename: %s\n", parts[i].c_str());
++		if (!Check_File_Digest(parts[i], required))
++			return false;
++	}
++	return true;
++}
++
++// The archive itself, or every part of a split backup.
++std::vector<string> twrpDigestDriver::Archive_Files(const string& Full_Filename) {
++	std::vector<string> parts;
++
++	if (TWFunc::Path_Exists(Full_Filename))
++		parts.push_back(Full_Filename);
++	else
++		parts = Split_Archive_Parts(Full_Filename);
++	return parts;
++}
++
++// Every "<name>NNN" / "<name>NNNN" file in the backup folder, including parts
++// that Split_Archive_Parts() does not reach because an earlier one is missing.
++std::vector<string> twrpDigestDriver::Archive_Parts_On_Disk(const string& Full_Filename) {
++	std::vector<string> parts;
++	string folder = TWFunc::Get_Path(Full_Filename), name = TWFunc::Get_Filename(Full_Filename);
++	DIR *d = opendir(folder.c_str());
++	struct dirent *de;
++
++	if (d == NULL)
++		return parts;
++	while ((de = readdir(d)) != NULL) {
++		size_t len = strlen(de->d_name);
++		if (len < name.size() + 3 || len > name.size() + 4 || strncmp(de->d_name, name.c_str(), name.size()) != 0)
++			continue;
++		bool digits = true;
++		for (size_t i = name.size(); i < len; i++)
++			digits = digits && isdigit((unsigned char)de->d_name[i]);
++		if (digits)
++			parts.push_back(folder + de->d_name);
++	}
++	closedir(d);
++	return parts;
++}
++
++// "<backup file>.parts" lists every archive of a tar backup with its size, so
++// that a missing, extra or truncated part is found before a restore wipes
++// anything. Stock TWRP/OrangeFox ignore the file (it does not end in .win).
++bool twrpDigestDriver::Write_Parts_List(const string& Full_Filename) {
++	std::vector<string> parts = Archive_Files(Full_Filename);
++	string list = "# OrangeFox backup parts v1: <file> <size>\n";
++	string list_filename = Full_Filename + ".parts";
++
++	if (parts.empty()) {
++		LOGERR("Backup file: '%s' not found!\n", Full_Filename.c_str());
++		return false;
++	}
++	for (size_t i = 0; i < parts.size(); i++)
++		list += TWFunc::Get_Filename(parts[i]) + " " + std::to_string(TWFunc::Get_File_Size(parts[i])) + "\n";
++	if (!TWFunc::write_to_file(list_filename, list)) {
++		LOGERR("Unable to write '%s'\n", list_filename.c_str());
++		return false;
++	}
++	tw_set_default_metadata(list_filename.c_str());
++	LOGINFO("Wrote parts list '%s' (%zu parts)\n", list_filename.c_str(), parts.size());
++	return true;
++}
++
++// Checks that the archives a restore would extract are exactly the ones the
++// backup wrote, and returns them in parts.
++bool twrpDigestDriver::Check_Parts_List(const string& Full_Filename, std::vector<string>& parts) {
++	string list_filename = Full_Filename + ".parts";
++	bool ret = true;
++
++	parts = Archive_Files(Full_Filename);
++	if (parts.empty()) {
++		gui_msg(Msg(msg::kError, "backup_file_missing=Backup file '{1}' not found.")(Full_Filename));
++		return false;
++	}
+ 	if (!TWFunc::Path_Exists(Full_Filename)) {
+-		// This is a split archive, we presume
+-		memset(split_filename, 0, sizeof(split_filename));
+-		while (index < 1000) {
+-			sprintf(split_filename, "%s%03i", Full_Filename.c_str(), index);
+-			if (!TWFunc::Path_Exists(split_filename))
++		// a restore stops at the first missing part of a thread and at the
++		// first missing thread, so anything after a gap would be left out
++		std::vector<string> on_disk = Archive_Parts_On_Disk(Full_Filename);
++		for (size_t i = 0; i < on_disk.size(); i++) {
++			if (std::find(parts.begin(), parts.end(), on_disk[i]) == parts.end()) {
++				gui_msg(Msg(msg::kError, "part_after_gap=Archive '{1}' follows a missing archive.")(on_disk[i]));
++				ret = false;
++			}
++		}
++	}
++	if (!TWFunc::Path_Exists(list_filename)) {
++		LOGINFO("No parts list '%s', backup made by another recovery\n", list_filename.c_str());
++		return ret;
++	}
++
++	std::vector<string> lines;
++	std::map<string, unsigned long long> listed;
++	string folder = TWFunc::Get_Path(Full_Filename);
++	if (TWFunc::read_file(list_filename, lines) != 0) {
++		gui_msg(Msg(msg::kError, "parts_list_error=Unable to read '{1}'.")(list_filename));
++		return false;
++	}
++	for (size_t i = 0; i < lines.size(); i++) {
++		char name[256];
++		unsigned long long size;
++		if (lines[i].empty() || lines[i][0] == '#')
++			continue;
++		if (sscanf(lines[i].c_str(), "%255s %llu", name, &size) != 2) {
++			gui_msg(Msg(msg::kError, "parts_list_error=Unable to read '{1}'.")(list_filename));
++			return false;
++		}
++		listed[name] = size;
++	}
++	for (std::map<string, unsigned long long>::iterator it = listed.begin(); it != listed.end(); it++) {
++		string part = folder + it->first;
++		if (!TWFunc::Path_Exists(part)) {
++			gui_msg(Msg(msg::kError, "part_missing=Archive '{1}' of this backup is missing.")(part));
++			ret = false;
++		} else if (TWFunc::Get_File_Size(part) != it->second) {
++			gui_msg(Msg(msg::kError, "part_size=Archive '{1}' is {2} bytes, the backup wrote {3}.")(part)(TWFunc::Get_File_Size(part))(it->second));
++			ret = false;
++		}
++	}
++	for (size_t i = 0; i < parts.size(); i++) {
++		if (listed.find(TWFunc::Get_Filename(parts[i])) == listed.end()) {
++			gui_msg(Msg(msg::kError, "part_unlisted=Archive '{1}' is not part of this backup.")(parts[i]));
++			ret = false;
++		}
++	}
++	if (ret)
++		LOGINFO("Parts list '%s' matches %zu archives\n", list_filename.c_str(), parts.size());
++	return ret;
++}
++
++// Parts of a split backup: <name>%i%02i for archive thread 0..8 (see
++// twrpTar::tarList). Every thread is listed, not only thread 0, so the
++// digests of multi-threaded backups cover all of their archives.
++std::vector<string> twrpDigestDriver::Split_Archive_Parts(string Full_Filename) {
++	std::vector<string> parts;
++	char filename[512];
++
++	for (int thread = 0; thread < 9; thread++) {
++		for (int index = 0; index <= MAX_ARCHIVE_COUNT; index++) {
++			snprintf(filename, sizeof(filename), "%s%i%02i", Full_Filename.c_str(), thread, index);
++			if (!TWFunc::Path_Exists(filename))
+ 				break;
+ 			parts.push_back(filename);
+ 		}
+@@ -209,15 +369,23 @@ bool twrpDigestDriver::Make_Digest(string Full_Filename) {
+ }
+ 
+ bool twrpDigestDriver::stream_file_to_digest(string filename, twrpDigest* digest) {
+-	char buf[4096];
+-	int bytes;
++	std::vector<unsigned char> buf(1024 * 1024);
++	ssize_t bytes;
+ 
+ 	int fd = open(filename.c_str(), O_RDONLY);
+ 	if (fd < 0) {
+ 		return false;
+ 	}
+-	while ((bytes = read(fd, &buf, sizeof(buf))) != 0) {
+-		digest->update((unsigned char*)buf, bytes);
++	while ((bytes = read(fd, buf.data(), buf.size())) != 0) {
++		if (bytes < 0) {
++			// used to be passed on to update() as a huge length
++			if (errno == EINTR)
++				continue;
++			LOGERR("Error reading '%s' (%s)\n", filename.c_str(), strerror(errno));
++			close(fd);
++			return false;
++		}
++		digest->update(buf.data(), bytes);
+ 	}
+ 	close(fd);
+ 	return true;
+diff --git a/twrpDigestDriver.hpp b/twrpDigestDriver.hpp
+index 9b49f8d5..f35ad247 100755
+--- a/twrpDigestDriver.hpp
++++ b/twrpDigestDriver.hpp
+@@ -25,13 +25,19 @@
+ class twrpDigestDriver {
+ public:
+ 
+-	static bool Check_File_Digest(const string& Filename);		//Check the digest of a TWRP partition backup
++	static bool Check_File_Digest(const string& Filename, bool required = false); //Check the digest of a TWRP partition backup; required: a missing digest file is an error
++	static string Find_Digest_File(const string& Filename, bool *use_sha2); // .sha2/.sha256/.md5/.md5sum of an archive, empty if none
++	static bool Has_Any_Digest(const std::vector<string>& parts);   // true if the backup was made with digests
+ 	static bool Check_Digest(string Full_Filename);				//Check to make sure the digest is correct
+ 	static bool Write_Digest(string Full_Filename);				//Write the digest to a file
+ 	static bool Make_Digest(string Full_Filename);				//Create the digest for a partition backup
+ 	static bool stream_file_to_digest(string filename, twrpDigest* digest); //Stream the file to twrpDigest
+ 	static int Run_Digest();				                //[f/d] generate digest for all added partitions
+ 	static std::vector<string> Split_Archive_Parts(string Full_Filename); // every thread/part of a split backup
++	static std::vector<string> Archive_Files(const string& Full_Filename); // the archive or the parts of a split backup
++	static std::vector<string> Archive_Parts_On_Disk(const string& Full_Filename); // every <name>NNN(N) file, gaps included
++	static bool Write_Parts_List(const string& Full_Filename);     // <name>.parts: archives and sizes of a tar backup
++	static bool Check_Parts_List(const string& Full_Filename, std::vector<string>& parts); // parts on disk == parts written
+ 	static bool Inline_Digest_Exists(const string& Full_Filename, const string& digest_filename); // .sha2 made by twrpTar while writing
+ 
+ };

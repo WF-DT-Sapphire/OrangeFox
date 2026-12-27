@@ -1,0 +1,876 @@
+From dfa7fd089c1b90037d7fa4fe6a8dd9a2cf4d3827 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:46:00 +0000
+Subject: [PATCH 16/19] twrpTar: restore fs-verity and directory times; warn
+ about IncFS apps
+
+Tar_Restore_Meta collects the extract hooks of all restore threads and,
+after the last one finished:
+- re-enables fs-verity on files archived with it, and on every *.apk
+  with an .idsig next to it (same rule as
+  PackageInstallerSession.enableFsVerityToAddedApksWithIdsig) for
+  backups made without the records
+- applies the deferred directory modes and times
+
+Tar_Find_Unrestorable_Apps(): apps installed incrementally (IncFS) keep
+their code outside /data/app, so a backup cannot bring them back; the
+backup and the restore of /data list them so the user knows to reinstall
+them (same version; data and UID are kept).
+
+Measured on sapphire with Android 16: 79/79 fs-verity files restored with
+verity, no "Deleting invalid package" after boot; first boot after the
+restore 107 s -> 83 s (package cache kept).
+---
+ Android.mk             |   1 +
+ partition.cpp          |   2 +
+ twrpTar.cpp            | 113 ++++++++++-
+ twrpTar.hpp            |   2 +
+ twrpTarMain/Android.mk |   2 +
+ twrpTarMeta.cpp        | 424 +++++++++++++++++++++++++++++++++++++++++
+ twrpTarMeta.hpp        | 114 +++++++++++
+ 7 files changed, 653 insertions(+), 5 deletions(-)
+ create mode 100644 twrpTarMeta.cpp
+ create mode 100644 twrpTarMeta.hpp
+
+diff --git a/Android.mk b/Android.mk
+index d35090d9..68f22945 100755
+--- a/Android.mk
++++ b/Android.mk
+@@ -61,6 +61,7 @@ LOCAL_SRC_FILES := \
+     twrp.cpp \
+     fixContexts.cpp \
+     twrpTar.cpp \
++    twrpTarMeta.cpp \
+     exclude.cpp \
+     find_file.cpp \
+     infomanager.cpp \
+diff --git a/partition.cpp b/partition.cpp
+index 132e89e8..9f2b8276 100644
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -2911,6 +2911,7 @@ bool TWPartition::Backup_Tar(PartitionSettings *part_settings, pid_t *tar_fork_p
+ 	tar.setsize(Backup_Size);
+ 	tar.partition_name = Backup_Name;
+ 	tar.backup_folder = part_settings->Backup_Folder;
++	tar.scan_apps = Mount_Point == "/data";
+ 	if (tar.createTarFork(tar_fork_pid) != 0)
+ 		return false;
+ 	return true;
+@@ -3158,6 +3159,7 @@ bool TWPartition::Restore_Tar(PartitionSettings *part_settings) {
+ 	tar.setdir(Backup_Path);
+ 	tar.setfn(Full_FileName);
+ 	tar.backup_name = Backup_Name;
++	tar.scan_apps = Mount_Point == "/data";
+ #ifndef TW_EXCLUDE_ENCRYPTED_BACKUPS
+ 	string Password;
+ 	DataManager::GetValue("tw_restore_password", Password);
+diff --git a/twrpTar.cpp b/twrpTar.cpp
+index 3e7a77d9..25808760 100755
+--- a/twrpTar.cpp
++++ b/twrpTar.cpp
+@@ -46,6 +46,7 @@ extern "C" {
+ #include <semaphore.h>
+ #include <openssl/sha.h>
+ #include "twrpTar.hpp"
++#include "twrpTarMeta.hpp"
+ #include "twcommon.h"
+ #include "variables.h"
+ #include "adbbu/libtwadbbu.hpp"
+@@ -70,13 +71,79 @@ extern "C" {
+ #endif
+ 
+ #ifdef USE_FSCRYPT
+-#define TWTAR_FLAGS TAR_GNU | TAR_STORE_SELINUX | TAR_STORE_POSIX_CAP | TAR_STORE_ANDROID_USER_XATTR | TAR_STORE_FSCRYPT_POL
++#define TWTAR_FLAGS TAR_GNU | TAR_STORE_SELINUX | TAR_STORE_POSIX_CAP | TAR_STORE_ANDROID_USER_XATTR | TAR_STORE_FSCRYPT_POL | TAR_STORE_FSVERITY
+ #else
+-#define TWTAR_FLAGS TAR_GNU | TAR_STORE_SELINUX | TAR_STORE_POSIX_CAP | TAR_STORE_ANDROID_USER_XATTR
++#define TWTAR_FLAGS TAR_GNU | TAR_STORE_SELINUX | TAR_STORE_POSIX_CAP | TAR_STORE_ANDROID_USER_XATTR | TAR_STORE_FSVERITY
+ #endif
+ 
+ using namespace std;
+ 
++// fs-verity files archived by all threads of the backup (tar child process)
++static Tar_Meta_Report backup_report;
++static pthread_mutex_t backup_report_lock = PTHREAD_MUTEX_INITIALIZER;
++
++// The tar child process hands its report over in a file
++static void Write_Child_Report(const Tar_Meta_Report& report) {
++	if (!report.Write(Tar_Meta_Report::Filename(getpid())))
++		LOGINFO("Unable to write '%s'\n", Tar_Meta_Report::Filename(getpid()).c_str());
++}
++
++static bool Read_Child_Report(pid_t pid, Tar_Meta_Report *report) {
++	string filename = Tar_Meta_Report::Filename(pid);
++	bool ret = report->Read(filename);
++	unlink(filename.c_str());
++	return ret;
++}
++
++// Apps whose code a tar backup can't bring back
++static void Show_Unrestorable_Apps(const vector<string>& incfs_packages, const vector<string>& app_dirs, bool restore) {
++	for (auto& p : incfs_packages) {
++		LOGINFO("Incrementally installed app: %s\n", p.c_str());
++		if (restore)
++			gui_msg(Msg(msg::kWarning, "fox_incfs_restore=App installed incrementally (IncFS), reinstall it (same version) to use it again: {1}")(p));
++		else
++			gui_msg(Msg(msg::kWarning, "fox_incfs_backup=App installed incrementally (IncFS): its code is not in the backup, it will need to be reinstalled after a restore: {1}")(p));
++	}
++	for (auto& d : app_dirs) {
++		LOGINFO("App code directory without APK: %s\n", d.c_str());
++		gui_msg(Msg(msg::kWarning, "fox_app_dir_no_apk=App code directory without APK (IncFS mount point or unfinished install); that app will need to be reinstalled: {1}")(d));
++	}
++}
++
++static void Show_Backup_Report(pid_t pid) {
++	Tar_Meta_Report report;
++	unsigned long long files, unknown;
++
++	if (!Read_Child_Report(pid, &report))
++		return;
++	files = report.Count(TAR_META_VERITY_FILES);
++	unknown = report.Count(TAR_META_VERITY_UNKNOWN);
++	LOGINFO("fs-verity: %llu files in the backup, %llu with unknown parameters\n", files, unknown);
++	if (files > 0)
++		gui_msg(Msg("fox_verity_backup=Files with fs-verity: {1} (kept in the backup)")(files));
++	for (auto& f : report.List(TAR_META_VERITY_UNKNOWN))
++		gui_msg(Msg(msg::kWarning, "fox_verity_backup_unknown=fs-verity parameters of '{1}' are unknown: it will be restored without fs-verity")(f));
++}
++
++static void Show_Restore_Report(pid_t pid) {
++	Tar_Meta_Report report;
++	unsigned long long enabled, failed;
++
++	if (!Read_Child_Report(pid, &report))
++		return;
++	enabled = report.Count(TAR_META_VERITY_ENABLED) + report.Count(TAR_META_VERITY_IDSIG);
++	if (enabled > 0)
++		gui_msg(Msg("fox_verity_restored=fs-verity restored on {1} files")(enabled));
++	for (auto& f : report.List(TAR_META_VERITY_FAILED))
++		gui_msg(Msg(msg::kWarning, "fox_verity_failed=fs-verity not restored on {1}")(f));
++	for (auto& f : report.List(TAR_META_IDSIG_REMOVED))
++		gui_msg(Msg(msg::kWarning, "fox_idsig_removed=Removed v4 signature {1}. Android will verify that app with its v2/v3 signature.")(f));
++	Show_Unrestorable_Apps(report.List(TAR_META_INCFS_PACKAGES), report.List(TAR_META_APP_DIRS_NO_APK), true);
++	failed = report.Count(TAR_META_DIRS_FAILED);
++	if (failed > 0)
++		gui_msg(Msg(msg::kWarning, "fox_dirs_meta_failed=Unable to restore the mode or modification time of {1} directories")(failed));
++}
++
+ twrpTar::twrpTar(void) {
+ 	inline_digest = false;
+ 	archive_selftest = false;
+@@ -92,6 +159,8 @@ twrpTar::twrpTar(void) {
+ 	Total_Backup_Size = 0;
+ 	Archive_Current_Size = 0;
+ 	include_root_dir = true;
++	scan_apps = false;
++	restore_meta = NULL;
+ 	tar_type.openfunc = open;
+ 	tar_type.closefunc = close;
+ 	tar_type.readfunc = read;
+@@ -150,6 +219,12 @@ int twrpTar::createTarFork(pid_t *tar_fork_pid) {
+ 	}
+ #endif
+ 
++	if (scan_apps && !part_settings->adbbackup) {
++		vector<string> incfs_packages, app_dirs;
++		Tar_Find_Unrestorable_Apps(tardir, &incfs_packages, &app_dirs);
++		Show_Unrestorable_Apps(incfs_packages, app_dirs, false);
++	}
++
+ 	if (pipe(progress_pipe) < 0) {
+ 		LOGINFO("Error creating progress tracking pipe\n");
+ 		gui_err("backup_error=Error creating backup.");
+@@ -399,6 +474,7 @@ int twrpTar::createTarFork(pid_t *tar_fork_pid) {
+ 				_exit(-1);
+ 			}
+ 			LOGINFO("Finished encrypted backup.\n");
++			Write_Child_Report(backup_report);
+ 			close(progress_pipe[1]);
+ 			_exit(0);
+ 		} else {
+@@ -517,7 +593,9 @@ int twrpTar::createTarFork(pid_t *tar_fork_pid) {
+ 			backup_info.SaveValues();
+ 		}
+ #endif //ndef BUILD_TWRPTAR_MAIN
+-		if (TWFunc::Wait_For_Child(*tar_fork_pid, &status, "createTarFork()") != 0)
++		int wait_ret = TWFunc::Wait_For_Child(*tar_fork_pid, &status, "createTarFork()");
++		Show_Backup_Report(*tar_fork_pid);
++		if (wait_ret != 0)
+ 			return -1;
+ 	}
+ 	return 0;
+@@ -539,13 +617,19 @@ int twrpTar::extractTarFork() {
+ 	{
+ 		if (tar_fork_pid == 0) // child process
+ 		{
++			// fs-verity, .idsig files and directory times once everything is extracted
++			Tar_Restore_Meta meta;
++			Tar_Meta_Report report;
+ 			close(progress_pipe[0]);
+ 			progress_pipe_fd = progress_pipe[1];
++			restore_meta = &meta;
+ 			if (TWFunc::Path_Exists(tarfn) || part_settings->adbbackup) {
+ 				LOGINFO("Single archive\n");
+ 				if (extract() != 0)
+ 					_exit(-1);
+ 				else {
++					meta.Finish(tardir, scan_apps, &report);
++					Write_Child_Report(report);
+ 					_exit(0);
+ 				}
+ 			} else {
+@@ -574,6 +658,7 @@ int twrpTar::extractTarFork() {
+ 					tars[0].thread_id = 0;
+ 					tars[0].progress_pipe_fd = progress_pipe_fd;
+ 					tars[0].part_settings = part_settings;
++					tars[0].restore_meta = &meta;
+ 					if (extractMulti((void*)&tars[0]) != 0) {
+ 						LOGINFO("Error extracting split archive.\n");
+ 						gui_err("restore_error=Error during restore process.");
+@@ -616,6 +701,7 @@ int twrpTar::extractTarFork() {
+ 						tars[i].thread_id = i;
+ 						tars[i].progress_pipe_fd = progress_pipe_fd;
+ 						tars[i].part_settings = part_settings;
++						tars[i].restore_meta = &meta;
+ 						LOGINFO("Creating extract thread ID %i\n", i);
+ 						ret = pthread_create(&tar_thread[i], &tattr, extractMulti, (void*)&tars[i]);
+ 						if (ret) {
+@@ -663,6 +749,8 @@ int twrpTar::extractTarFork() {
+ 					_exit(-1);
+ 				}
+ 				LOGINFO("Finished encrypted restore.\n");
++				meta.Finish(tardir, scan_apps, &report);
++				Write_Child_Report(report);
+ 				close(progress_pipe_fd);
+ 				_exit(0);
+ 			}
+@@ -682,7 +770,9 @@ int twrpTar::extractTarFork() {
+ 			close(progress_pipe[0]);
+ 			part_settings->progress->UpdateDisplayDetails(true);
+ 
+-			if (TWFunc::Wait_For_Child(tar_fork_pid, &status, "extractTarFork()") != 0)
++			int wait_ret = TWFunc::Wait_For_Child(tar_fork_pid, &status, "extractTarFork()");
++			Show_Restore_Report(tar_fork_pid);
++			if (wait_ret != 0)
+ 				return -1;
+ 		}
+ 	}
+@@ -847,7 +937,10 @@ int twrpTar::extractTar() {
+ 	char* charRootDir = (char*) tardir.c_str();
+ 	if (openTar() == -1)
+ 		return -1;
+-	if (tar_extract_all(t, charRootDir, &progress_pipe_fd) != 0) {
++	tar_set_extract_hooks(restore_meta ? restore_meta->Hooks() : NULL);
++	int ret = tar_extract_all(t, charRootDir, &progress_pipe_fd);
++	tar_set_extract_hooks(NULL);
++	if (ret != 0) {
+ 		LOGINFO("Unable to extract tar archive '%s'\n", tarfn.c_str());
+ 		gui_err("restore_error=Error during restore process.");
+ 		return -1;
+@@ -2119,6 +2212,16 @@ int twrpTar::addFile(string fn, bool include_root) {
+ 		if (tar_append_file(t, charTarFile, charTarPath) == -1)
+ 			return -1;
+ 	}
++	if (t->th_buf.fsverity != NULL) {
++		bool known = t->th_buf.fsverity->params != TAR_FSVERITY_PARAMS_UNKNOWN;
++		pthread_mutex_lock(&backup_report_lock);
++		backup_report.Add(TAR_META_VERITY_FILES);
++		if (!known) {
++			backup_report.Add(TAR_META_VERITY_UNKNOWN);
++			backup_report.Append(TAR_META_VERITY_UNKNOWN, fn);
++		}
++		pthread_mutex_unlock(&backup_report_lock);
++	}
+ 	return 0;
+ }
+ 
+diff --git a/twrpTar.hpp b/twrpTar.hpp
+index 08c3c549..509d8c0c 100644
+--- a/twrpTar.hpp
++++ b/twrpTar.hpp
+@@ -107,6 +107,7 @@ public:
+ 	string backup_folder;
+ 	PartitionSettings *part_settings;
+ 	TWExclude *backup_exclusions;
++	bool scan_apps;                           // the tree is an Android /data: report apps tar can't restore
+ 
+ private:
+ 	int extract();
+@@ -153,6 +154,7 @@ private:
+ 	pid_t pigz_pid;
+ 	pid_t oaes_pid;
+ 	unsigned long long file_count;
++	Tar_Restore_Meta *restore_meta;           // restore: shared by all extraction threads
+ 
+ 	string tardir;
+ 	string tarfn;
+diff --git a/twrpTarMain/Android.mk b/twrpTarMain/Android.mk
+index a80b4de5..fb3d92b5 100644
+--- a/twrpTarMain/Android.mk
++++ b/twrpTarMain/Android.mk
+@@ -7,6 +7,7 @@ LOCAL_SRC_FILES:= \
+ 	twrpTarMain.cpp \
+ 	../twrp-functions.cpp \
+ 	../twrpTar.cpp \
++	../twrpTarMeta.cpp \
+ 	../tarWrite.c \
+ 	../exclude.cpp \
+ 	../progresstracking.cpp \
+@@ -49,6 +50,7 @@ LOCAL_SRC_FILES:= \
+ 	twrpTarMain.cpp \
+ 	../twrp-functions.cpp \
+ 	../twrpTar.cpp \
++	../twrpTarMeta.cpp \
+ 	../tarWrite.c \
+ 	../exclude.cpp \
+ 	../progresstracking.cpp \
+diff --git a/twrpTarMeta.cpp b/twrpTarMeta.cpp
+new file mode 100644
+index 00000000..0f9fac29
+--- /dev/null
++++ b/twrpTarMeta.cpp
+@@ -0,0 +1,424 @@
++/*
++	Copyright (C) 2026 Allenbv
++	This file is part of the OrangeFox Recovery Project.
++
++	TWRP is free software: you can redistribute it and/or modify
++	it under the terms of the GNU General Public License as published by
++	the Free Software Foundation, either version 3 of the License, or
++	(at your option) any later version.
++
++	TWRP is distributed in the hope that it will be useful,
++	but WITHOUT ANY WARRANTY; without even the implied warranty of
++	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++	GNU General Public License for more details.
++
++	You should have received a copy of the GNU General Public License
++	along with TWRP.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <algorithm>
++#include <atomic>
++#include <fstream>
++#include <functional>
++#include <set>
++#include "twrpTarMeta.hpp"
++#include "twcommon.h"
++
++using namespace std;
++
++#define IDSIG_SUFFIX ".idsig"
++#define IDSIG_SUFFIX_LEN 6
++
++// fn(0..count-1) on up to 8 threads
++struct Parallel_Work {
++	const function<void(size_t)> *fn;
++	size_t count;
++	std::atomic<size_t> next;
++};
++
++static void *Parallel_Worker(void *cookie) {
++	Parallel_Work *work = (Parallel_Work*) cookie;
++	size_t i;
++
++	while ((i = work->next++) < work->count)
++		(*work->fn)(i);
++	return NULL;
++}
++
++static void Run_Parallel(size_t count, const function<void(size_t)>& fn) {
++	Parallel_Work work;
++	pthread_t threads[8];
++	long cpus = sysconf(_SC_NPROCESSORS_ONLN);
++	unsigned wanted = cpus < 1 ? 1 : cpus > 8 ? 8 : (unsigned) cpus, started = 0, i;
++
++	work.fn = &fn;
++	work.count = count;
++	work.next = 0;
++	if (wanted > count)
++		wanted = count;
++	// the calling thread is one of them; if a thread can't be created the
++	// others share its part
++	for (i = 1; i < wanted; i++) {
++		if (pthread_create(&threads[started], NULL, Parallel_Worker, &work) != 0)
++			break;
++		started++;
++	}
++	Parallel_Worker(&work);
++	for (i = 0; i < started; i++)
++		pthread_join(threads[i], NULL);
++}
++
++string Tar_Normalize_Path(const string& path) {
++	string out;
++
++	out.reserve(path.size());
++	for (char c : path) {
++		if (c == '/' && !out.empty() && out.back() == '/')
++			continue;
++		out += c;
++	}
++	if (out.size() > 1 && out.back() == '/')
++		out.erase(out.size() - 1);
++	return out;
++}
++
++unsigned long long Tar_Meta_Report::Count(const string& key) const {
++	auto it = counts.find(key);
++	return it == counts.end() ? 0 : it->second;
++}
++
++vector<string> Tar_Meta_Report::List(const string& key) const {
++	auto it = lists.find(key);
++	return it == lists.end() ? vector<string>() : it->second;
++}
++
++string Tar_Meta_Report::Filename(pid_t pid) {
++	return "/tmp/.twrptar-report-" + to_string(pid);
++}
++
++bool Tar_Meta_Report::Write(const string& filename) const {
++	string tmp = filename + ".tmp";
++	ofstream out(tmp.c_str(), ios::trunc);
++
++	if (!out)
++		return false;
++	for (auto& c : counts)
++		out << "count " << c.first << " " << c.second << "\n";
++	for (auto& l : lists) {
++		for (auto item : l.second) {
++			replace(item.begin(), item.end(), '\n', '?');
++			out << "item " << l.first << " " << item << "\n";
++		}
++	}
++	out.close();
++	if (!out || rename(tmp.c_str(), filename.c_str()) != 0) {
++		unlink(tmp.c_str());
++		return false;
++	}
++	return true;
++}
++
++bool Tar_Meta_Report::Read(const string& filename) {
++	ifstream in(filename.c_str());
++	string line;
++
++	if (!in)
++		return false;
++	while (getline(in, line)) {
++		size_t a = line.find(' '), b = a == string::npos ? a : line.find(' ', a + 1);
++		if (b == string::npos)
++			continue;
++		string type = line.substr(0, a), key = line.substr(a + 1, b - a - 1), value = line.substr(b + 1);
++		if (type == "count")
++			counts[key] += strtoull(value.c_str(), NULL, 10);
++		else if (type == "item")
++			lists[key].push_back(value);
++	}
++	return true;
++}
++
++Tar_Restore_Meta::Tar_Restore_Meta() {
++	pthread_mutex_init(&lock, NULL);
++	hooks.extracted = Extracted;
++	hooks.defer_dir_meta = 1;
++	hooks.cookie = this;
++}
++
++Tar_Restore_Meta::~Tar_Restore_Meta() {
++	for (auto& f : verity_files)
++		tar_fsverity_free(f.verity);
++	pthread_mutex_destroy(&lock);
++}
++
++// tar_extract_hooks_t.extracted, from every extraction thread
++void Tar_Restore_Meta::Extracted(void *cookie, TAR *t, const char *realname) {
++	Tar_Restore_Meta *meta = (Tar_Restore_Meta*) cookie;
++	bool dir = TH_ISDIR(t), reg = !dir && TH_ISREG(t);
++	struct tar_fsverity *verity = reg ? t->th_buf.fsverity : NULL;
++	size_t len = strlen(realname);
++	bool idsig = reg && len > IDSIG_SUFFIX_LEN && strcmp(realname + len - IDSIG_SUFFIX_LEN, IDSIG_SUFFIX) == 0;
++
++	if (!dir && verity == NULL && !idsig)
++		return;
++	string path = Tar_Normalize_Path(realname);
++	struct tar_fsverity *copy = verity ? tar_fsverity_dup(verity) : NULL;
++	if (verity != NULL && copy == NULL)
++		LOGINFO("Out of memory for the fs-verity record of '%s'\n", path.c_str());
++
++	pthread_mutex_lock(&meta->lock);
++	if (dir) {
++		Dir_Meta d;
++		d.path = path;
++		d.mode = th_get_mode(t);
++		d.mtime = (time_t) th_get_mtime(t);
++		meta->dirs.push_back(d);
++	}
++	if (copy != NULL) {
++		auto it = meta->verity_index.find(path);
++		if (it != meta->verity_index.end()) {
++			// extracted again: the last one is on disk
++			tar_fsverity_free(meta->verity_files[it->second].verity);
++			meta->verity_files[it->second].verity = copy;
++		} else {
++			Verity_File f;
++			f.path = path;
++			f.verity = copy;
++			f.error = 0;
++			meta->verity_index[path] = meta->verity_files.size();
++			meta->verity_files.push_back(f);
++		}
++	}
++	if (idsig)
++		meta->idsig_files.push_back(path);
++	pthread_mutex_unlock(&meta->lock);
++}
++
++static string Verity_Error(int error) {
++	if (error == EINVAL)
++		return "fs-verity parameters unknown or unsupported";
++	if (error == EBADMSG)
++		return "the fs-verity digest differs from the backup";
++	if (error == EOPNOTSUPP || error == ENOTTY)
++		return "fs-verity is not supported by this file system or kernel";
++	return strerror(error);
++}
++
++void Tar_Restore_Meta::Enable_Verity(Verity_File *file) {
++	file->error = tar_fsverity_enable(file->path.c_str(), file->verity) == 0 ? 0 : errno;
++	if (file->error != 0 && file->error != EINVAL && file->error != EBADMSG && file->verity->sig_size > 0) {
++		// the builtin signature is checked against the kernel's keyring
++		LOGINFO("'%s' has a builtin fs-verity signature (%u bytes)\n", file->path.c_str(), file->verity->sig_size);
++	}
++}
++
++// Android (ApkSignatureSchemeV4Verifier, 15 and later) refuses an APK that
++// has a "<apk>.idsig" but no fs-verity, and PackageManager then deletes the
++// whole package. Each .idsig restored must end up next to an APK with
++// fs-verity whose digest matches it, or be removed so that the APK is checked
++// with its v2/v3 signature as Android 14 and earlier always did.
++void Tar_Restore_Meta::Check_Idsig(const string& idsig, Tar_Meta_Report *report, pthread_mutex_t *report_lock) {
++	string apk = idsig.substr(0, idsig.size() - IDSIG_SUFFIX_LEN), reason;
++	struct stat st;
++
++	if (lstat(apk.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
++		return; // nothing it would apply to
++	auto it = verity_index.find(apk);
++	if (it != verity_index.end()) {
++		// recorded at backup: enabled exactly as it was, or not at all
++		const Verity_File& f = verity_files[it->second];
++		if (f.error == 0)
++			return;
++		reason = "fs-verity of the APK could not be restored: " + Verity_Error(f.error);
++	} else {
++		// backup without a record (older OrangeFox/TWRP): the parameters
++		// and root hash in the v4 signature, if they are those of the APK
++		struct tar_idsig_hashing h;
++		unsigned dsize;
++		if (tar_idsig_read_hashing(idsig.c_str(), &h) != 0) {
++			reason = "unreadable v4 signature";
++		} else if ((dsize = tar_fsverity_digest_size(h.hash_algorithm)) == 0 || h.root_hash_size != dsize
++				|| h.log_blocksize < 10 || h.log_blocksize > 16) {
++			reason = "unsupported v4 hashing parameters (algorithm " + to_string(h.hash_algorithm)
++				+ ", log2 block size " + to_string(h.log_blocksize) + ")";
++		} else {
++			unsigned char root[TAR_FSVERITY_MAX_DIGEST];
++			struct tar_fsverity v;
++			int fd = open(apk.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW), ret = -1;
++
++			memset(&v, 0, sizeof(v));
++			if (fd >= 0) {
++				ret = tar_fsverity_compute(fd, h.hash_algorithm, h.log_blocksize, h.salt, h.salt_size,
++					root, v.digest, NULL);
++				close(fd);
++			}
++			if (ret != 0) {
++				reason = string("unable to read the APK: ") + strerror(errno);
++			} else if (memcmp(root, h.root_hash, dsize) != 0) {
++				reason = "the v4 signature does not match the APK";
++			} else {
++				v.hash_algorithm = h.hash_algorithm;
++				v.log_blocksize = h.log_blocksize;
++				v.salt_size = h.salt_size;
++				memcpy(v.salt, h.salt, h.salt_size);
++				v.digest_size = dsize;
++				v.params = TAR_FSVERITY_PARAMS_DERIVED;
++				if (tar_fsverity_enable(apk.c_str(), &v) == 0) {
++					LOGINFO("Enabled fs-verity on '%s' from its v4 signature\n", apk.c_str());
++					pthread_mutex_lock(report_lock);
++					report->Add(TAR_META_VERITY_IDSIG);
++					pthread_mutex_unlock(report_lock);
++					return;
++				}
++				reason = "unable to enable fs-verity: " + Verity_Error(errno);
++			}
++		}
++	}
++
++	string item;
++	if (unlink(idsig.c_str()) == 0) {
++		LOGINFO("Removed '%s': %s\n", idsig.c_str(), reason.c_str());
++		item = idsig + ": " + reason;
++	} else {
++		LOGINFO("Unable to remove '%s' (%s): %s\n", idsig.c_str(), strerror(errno), reason.c_str());
++		item = idsig + ": " + reason + "; NOT removed: " + strerror(errno);
++	}
++	pthread_mutex_lock(report_lock);
++	report->Append(TAR_META_IDSIG_REMOVED, item);
++	pthread_mutex_unlock(report_lock);
++}
++
++void Tar_Restore_Meta::Finish(const string& root, bool scan_apps, Tar_Meta_Report *report) {
++	pthread_mutex_t report_lock;
++	size_t i;
++
++	// fs-verity, as recorded; each one reads its whole file
++	if (!verity_files.empty()) {
++		Run_Parallel(verity_files.size(), [this](size_t n) { Enable_Verity(&verity_files[n]); });
++		for (auto& f : verity_files) {
++			if (f.error == 0) {
++				report->Add(TAR_META_VERITY_ENABLED);
++			} else {
++				LOGINFO("fs-verity not restored on '%s': %s\n", f.path.c_str(), Verity_Error(f.error).c_str());
++				report->Append(TAR_META_VERITY_FAILED, f.path + ": " + Verity_Error(f.error));
++			}
++		}
++		LOGINFO("fs-verity restored on %llu of %zu files\n", report->Count(TAR_META_VERITY_ENABLED), verity_files.size());
++	}
++
++	// v4 signatures (removing one changes its directory's mtime: before the directories)
++	pthread_mutex_init(&report_lock, NULL);
++	Run_Parallel(idsig_files.size(), [&](size_t n) { Check_Idsig(idsig_files[n], report, &report_lock); });
++	pthread_mutex_destroy(&report_lock);
++
++	if (scan_apps) {
++		vector<string> incfs, no_apk;
++		Tar_Find_Unrestorable_Apps(root, &incfs, &no_apk);
++		for (auto& p : incfs)
++			report->Append(TAR_META_INCFS_PACKAGES, p);
++		for (auto& d : no_apk)
++			report->Append(TAR_META_APP_DIRS_NO_APK, d);
++	}
++
++	// directories last, mode before times; the deepest were extracted last
++	for (i = dirs.size(); i-- > 0; ) {
++		const Dir_Meta& d = dirs[i];
++		struct timespec times[2];
++		times[0].tv_sec = times[1].tv_sec = d.mtime;
++		times[0].tv_nsec = times[1].tv_nsec = 0;
++		if (chmod(d.path.c_str(), d.mode) != 0 || utimensat(AT_FDCWD, d.path.c_str(), times, AT_SYMLINK_NOFOLLOW) != 0) {
++			if (report->Count(TAR_META_DIRS_FAILED) < 20) {
++				LOGINFO("Unable to set the mode/times of '%s': %s\n", d.path.c_str(), strerror(errno));
++				report->Append(TAR_META_DIRS_FAILED, d.path + ": " + strerror(errno));
++			}
++			report->Add(TAR_META_DIRS_FAILED);
++		} else {
++			report->Add(TAR_META_DIRS);
++		}
++	}
++	if (!dirs.empty())
++		LOGINFO("Set mode and times of %llu directories after extraction\n", report->Count(TAR_META_DIRS));
++}
++
++// a regular file "*.apk" in dir, or in its subdirectories down to depth
++static bool Has_Apk(const string& dir, int depth) {
++	DIR *d = opendir(dir.c_str());
++	struct dirent *de;
++	bool found = false;
++
++	if (d == NULL)
++		return false;
++	while (!found && (de = readdir(d)) != NULL) {
++		string name = de->d_name, path = dir + "/" + name;
++		struct stat st;
++		if (name == "." || name == ".." || lstat(path.c_str(), &st) != 0)
++			continue;
++		if (S_ISREG(st.st_mode) && name.size() > 4 && name.compare(name.size() - 4, 4, ".apk") == 0)
++			found = true;
++		else if (S_ISDIR(st.st_mode) && depth > 0)
++			found = Has_Apk(path, depth - 1);
++	}
++	closedir(d);
++	return found;
++}
++
++static vector<string> Subdirectories(const string& dir) {
++	vector<string> out;
++	DIR *d = opendir(dir.c_str());
++	struct dirent *de;
++
++	if (d == NULL)
++		return out;
++	while ((de = readdir(d)) != NULL) {
++		string name = de->d_name;
++		struct stat st;
++		if (name != "." && name != ".." && lstat((dir + "/" + name).c_str(), &st) == 0 && S_ISDIR(st.st_mode))
++			out.push_back(name);
++	}
++	closedir(d);
++	sort(out.begin(), out.end());
++	return out;
++}
++
++void Tar_Find_Unrestorable_Apps(const string& root, vector<string> *incfs_packages, vector<string> *app_dirs_without_apk) {
++	// <root>/incremental/<mount>/backing_store/<storage>/<package>-<random>/
++	// (IncrementalService: one mount per install session, the code paths of
++	// its packages named as PackageManager names them, "<package>-<random>";
++	// a package name can't contain '-')
++	string incremental = root + "/incremental";
++	for (auto& mount : Subdirectories(incremental)) {
++		set<string> packages;
++		string backing = incremental + "/" + mount + "/backing_store";
++		for (auto& storage : Subdirectories(backing)) {
++			for (auto& code : Subdirectories(backing + "/" + storage)) {
++				size_t dash = code.find('-');
++				if (dash != string::npos && dash > 0)
++					packages.insert(code.substr(0, dash));
++			}
++		}
++		if (packages.empty())
++			incfs_packages->push_back("(unknown package, " + incremental + "/" + mount + ")");
++		for (auto& p : packages)
++			incfs_packages->push_back(p);
++	}
++
++	// <root>/app/<dir>/ with no APK in it or the directories below
++	// (Android 11+: ~~<random>/<package>-<random>/base.apk; before: <package>-<n>/base.apk)
++	string app = root + "/app";
++	for (auto& dir : Subdirectories(app)) {
++		string path = app + "/" + dir;
++		if (!Has_Apk(path, 1)) {
++			vector<string> sub = Subdirectories(path);
++			string what = path;
++			if (!sub.empty())
++				what += " (" + sub[0] + (sub.size() > 1 ? ", ..." : "") + ")";
++			app_dirs_without_apk->push_back(what);
++		}
++	}
++}
+diff --git a/twrpTarMeta.hpp b/twrpTarMeta.hpp
+new file mode 100644
+index 00000000..3de38a3c
+--- /dev/null
++++ b/twrpTarMeta.hpp
+@@ -0,0 +1,114 @@
++/*
++	Copyright (C) 2026 Allenbv
++	This file is part of the OrangeFox Recovery Project.
++
++	TWRP is free software: you can redistribute it and/or modify
++	it under the terms of the GNU General Public License as published by
++	the Free Software Foundation, either version 3 of the License, or
++	(at your option) any later version.
++
++	TWRP is distributed in the hope that it will be useful,
++	but WITHOUT ANY WARRANTY; without even the implied warranty of
++	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++	GNU General Public License for more details.
++
++	You should have received a copy of the GNU General Public License
++	along with TWRP.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++// What a restore has to finish once every extraction thread is done:
++// fs-verity (which can only be enabled on a file that is complete and no
++// longer open for writing), the APK Signature Scheme v4 rule Android applies
++// to APKs with a "<apk>.idsig", and the mode and times of directories, which
++// extracting their contents (possibly from several archives at once) would
++// otherwise change after they were set.
++
++#ifndef TWRPTARMETA_HPP
++#define TWRPTARMETA_HPP
++
++extern "C" {
++	#include "libtar/libtar.h"
++}
++#include <pthread.h>
++#include <sys/types.h>
++#include <map>
++#include <string>
++#include <vector>
++
++// Counters and lists a tar child process hands to the recovery process
++// (one "count <key> <n>" or "item <key> <text>" per line)
++class Tar_Meta_Report {
++public:
++	void Add(const std::string& key, unsigned long long n = 1) { counts[key] += n; }
++	void Append(const std::string& key, const std::string& item) { lists[key].push_back(item); }
++	unsigned long long Count(const std::string& key) const;
++	std::vector<std::string> List(const std::string& key) const;
++	bool Write(const std::string& filename) const;
++	bool Read(const std::string& filename);
++	static std::string Filename(pid_t pid);    // in /tmp, per tar child process
++
++private:
++	std::map<std::string, unsigned long long> counts;
++	std::map<std::string, std::vector<std::string> > lists;
++};
++
++// Report keys
++#define TAR_META_VERITY_FILES      "verity_files"       // backup: files with fs-verity
++#define TAR_META_VERITY_UNKNOWN    "verity_unknown"     // backup: ... whose parameters are unknown
++#define TAR_META_VERITY_ENABLED    "verity_enabled"     // restore: enabled as recorded, digest checked
++#define TAR_META_VERITY_FAILED     "verity_failed"      // restore: "<file>: <error>"
++#define TAR_META_VERITY_IDSIG      "verity_from_idsig"  // restore: enabled from a validated .idsig
++#define TAR_META_IDSIG_REMOVED     "idsig_removed"      // restore: "<file>.idsig: <reason>"
++#define TAR_META_DIRS              "dirs"               // restore: directories whose mode/times were set
++#define TAR_META_DIRS_FAILED       "dirs_failed"        // restore: "<dir>: <error>"
++#define TAR_META_INCFS_PACKAGES    "incfs_packages"     // packages installed incrementally (IncFS)
++#define TAR_META_APP_DIRS_NO_APK   "app_dirs_no_apk"    // app code directories without any APK
++
++class Tar_Restore_Meta {
++public:
++	Tar_Restore_Meta();
++	~Tar_Restore_Meta();
++
++	// for tar_set_extract_hooks() in every extraction thread
++	const tar_extract_hooks_t *Hooks() const { return &hooks; }
++
++	// Once every extraction thread has finished: fs-verity (several files at
++	// once), the .idsig rule, then the directories. scan_apps: root is an
++	// Android /data, report apps that can't work after the restore.
++	void Finish(const std::string& root, bool scan_apps, Tar_Meta_Report *report);
++
++private:
++	struct Dir_Meta {
++		std::string path;
++		mode_t mode;
++		time_t mtime;
++	};
++	struct Verity_File {
++		std::string path;
++		struct tar_fsverity *verity;
++		int error;                         // errno of tar_fsverity_enable(), 0 if it worked
++	};
++	static void Extracted(void *cookie, TAR *t, const char *realname);
++	void Enable_Verity(Verity_File *file);
++	void Check_Idsig(const std::string& idsig, Tar_Meta_Report *report, pthread_mutex_t *report_lock);
++
++	pthread_mutex_t lock;
++	tar_extract_hooks_t hooks;
++	std::vector<Dir_Meta> dirs;
++	std::vector<Verity_File> verity_files;
++	std::map<std::string, size_t> verity_index; // path -> verity_files
++	std::vector<std::string> idsig_files;
++};
++
++// Apps of an Android /data that a tar backup can't bring back: packages
++// installed incrementally (their code lives in IncFS storages under
++// <root>/incremental, whose metadata is kernel state, and IncrementalService
++// discards a restored storage), and app code directories under <root>/app
++// that hold no APK (an IncFS app's mount point, an interrupted install).
++void Tar_Find_Unrestorable_Apps(const std::string& root, std::vector<std::string> *incfs_packages,
++	std::vector<std::string> *app_dirs_without_apk);
++
++// "/data//app/x/" -> "/data/app/x"
++std::string Tar_Normalize_Path(const std::string& path);
++
++#endif // TWRPTARMETA_HPP

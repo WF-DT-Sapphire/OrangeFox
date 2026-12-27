@@ -1,0 +1,660 @@
+From aa36406d4ea2f57661fd70c059bf51970987dc2a Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 07/19] gui: frame pacing without busy-waiting, flip thread,
+ GUIPROF profiler
+
+- loopTimer(): instead of polling input with a zero timeout until the
+  frame is due (one core at 100% even when idle), sleep in poll() until
+  the next input event or the frame deadline; keep a fixed frame schedule
+  instead of restarting it after each frame. ev_get_us() gives
+  microsecond timeouts. Idle CPU: ~100% -> ~1%.
+- minuitwrp/drm: the copy into the dumb buffer and the commit run on a
+  separate flip thread with 2 draw buffers, so rendering the next frame
+  overlaps the flip. gr_draw_buffer_count() tells the GUI that partial
+  updates need a full redraw when buffers rotate.
+- TW_GUI_PROFILE (BoardConfig, exported to Soong): optional GUIPROF
+  statistics in recovery.log (fps, render/flip/commit times, CPU).
+  Diagnostic builds only; release builds leave it unset.
+
+With TW_FRAMERATE := 120 on a 120 Hz panel the GUI reaches ~117-120 fps
+while scrolling (stock: 15-17 fps measured on sapphire).
+---
+ gui/gui.cpp                         | 175 +++++++++++++++++++++++++---
+ gui/libguitwrp_defaults.go          |   4 +
+ gui/pages.cpp                       |   9 ++
+ minuitwrp/events.cpp                |  14 ++-
+ minuitwrp/graphics.cpp              |  10 ++
+ minuitwrp/graphics_drm.cpp          | 125 ++++++++++++++++++++
+ minuitwrp/include/minuitwrp/minui.h |  18 +++
+ minuitwrp/libminuitwrp_defaults.go  |   4 +
+ orangefox_soong.mk                  |   3 +-
+ 9 files changed, 346 insertions(+), 16 deletions(-)
+
+diff --git a/gui/gui.cpp b/gui/gui.cpp
+index cf94607d..98eb32bb 100644
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -88,6 +88,115 @@ static int gRecorder = -1;
+ static long long g_suppress_power_toggle_until_ms = 0;
+ static inline long long nowMs() { struct timeval t; gettimeofday(&t, NULL); return (long long)t.tv_sec * 1000LL + t.tv_usec / 1000; }
+ 
++#ifdef TW_GUI_PROFILE
++// GUI frame profiling (TW_GUI_PROFILE := true): accumulates the time spent in
++// the main loop and logs one "GUIPROF" line per second to the log file.
++#include <algorithm>
++#include <map>
++#include <vector>
++struct gui_prof_stat {
++	int count;
++	long long total_us;
++	long long max_us;
++	void add(long long us) { count++; total_us += us; if (us > max_us) max_us = us; }
++};
++static struct {
++	long long start_us;
++	long long start_cpu_us;
++	int frames;
++	int loop_iters;
++	gui_prof_stat loop, update, render, flip;
++	std::map<const char*, gui_prof_stat> objects;
++} gprof;
++
++long long gui_prof_now_us(void)
++{
++	timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return (long long)t.tv_sec * 1000000LL + t.tv_nsec / 1000;
++}
++
++static long long gui_prof_cpu_us(void)
++{
++	timespec t;
++	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
++	return (long long)t.tv_sec * 1000000LL + t.tv_nsec / 1000;
++}
++
++// called by Page::Render for every top level object
++void gui_prof_add_object(const char* type, long long us)
++{
++	gprof.objects[type].add(us);
++}
++
++static void gui_prof_report(void)
++{
++	long long now = gui_prof_now_us();
++	if (gprof.start_us == 0) {
++		gprof.start_us = now;
++		gprof.start_cpu_us = gui_prof_cpu_us();
++		return;
++	}
++	long long elapsed = now - gprof.start_us;
++	if (elapsed < 1000000)
++		return;
++
++	struct gr_flip_prof fp = gr_flip_stats;
++	memset(&gr_flip_stats, 0, sizeof(gr_flip_stats));
++	long long cpu = gui_prof_cpu_us();
++
++	// while nothing is drawn only report every 10 seconds
++	static int quiet_reports = 0;
++	if (gprof.frames > 0 || ++quiet_reports >= 10) {
++		quiet_reports = 0;
++		// the 4 object types with the most render time
++		std::vector<std::pair<long long, const char*> > order;
++		for (auto& o : gprof.objects)
++			order.push_back(std::make_pair(o.second.total_us, o.first));
++		std::sort(order.rbegin(), order.rend());
++		std::string top_out;
++		for (size_t i = 0; i < order.size() && i < 4; i++) {
++			const gui_prof_stat& o = gprof.objects[order[i].second];
++			// skip the length prefix of the mangled type name
++			const char* name = order[i].second;
++			while (*name >= '0' && *name <= '9')
++				name++;
++			char buf[128];
++			snprintf(buf, sizeof(buf), "%s%s=%.1fms/%d/max%.1f", i ? "," : "", name, o.total_us / 1000.0, o.count, o.max_us / 1000.0);
++			top_out += buf;
++		}
++
++#define PROF_AVG(s) ((s).count ? (s).total_us / 1000.0 / (s).count : 0.0)
++		LOGINFO("GUIPROF t=%.2fs fps=%.1f cpu=%d%% loop=%d/%.1fms(it %d) upd=%d/%.2f/%.2f render=%d/%.2f/%.2f flip=%d/%.2f/%.2f copy=%.2f/%.2f commit=%.2f/%.2f vblwait=%.2f/%.2f gwait=%.2f/%.2f copied=%d%% top=%s\n",
++			elapsed / 1000000.0, gprof.frames * 1000000.0 / elapsed,
++			(int)((cpu - gprof.start_cpu_us) * 100 / elapsed),
++			gprof.loop.count, gprof.loop.total_us / 1000.0, gprof.loop_iters,
++			gprof.update.count, PROF_AVG(gprof.update), gprof.update.max_us / 1000.0,
++			gprof.render.count, PROF_AVG(gprof.render), gprof.render.max_us / 1000.0,
++			gprof.flip.count, PROF_AVG(gprof.flip), gprof.flip.max_us / 1000.0,
++			fp.count ? fp.copy_us / 1000.0 / fp.count : 0.0, fp.copy_max_us / 1000.0,
++			fp.count ? fp.commit_us / 1000.0 / fp.count : 0.0, fp.commit_max_us / 1000.0,
++			fp.count ? fp.wait_us / 1000.0 / fp.count : 0.0, fp.wait_max_us / 1000.0,
++			gprof.flip.count ? fp.gui_wait_us / 1000.0 / gprof.flip.count : 0.0, fp.gui_wait_max_us / 1000.0,
++			fp.rows_total ? (int)(fp.rows_copied * 100 / fp.rows_total) : 0,
++			top_out.c_str());
++#undef PROF_AVG
++	}
++
++	gprof.frames = 0;
++	gprof.loop_iters = 0;
++	gprof.loop = gprof.update = gprof.render = gprof.flip = gui_prof_stat();
++	gprof.objects.clear();
++	gprof.start_us = now;
++	gprof.start_cpu_us = cpu;
++}
++#define GUI_PROF_BEGIN(t) long long t = gui_prof_now_us()
++#define GUI_PROF_END(t, stat) gprof.stat.add(gui_prof_now_us() - t)
++#else
++#define GUI_PROF_BEGIN(t) do {} while (0)
++#define GUI_PROF_END(t, stat) do {} while (0)
++#endif
++
+ extern "C" void gr_write_frame_to_file(int fd);
+ 
+ static void flip(void)
+@@ -99,7 +208,12 @@ static void flip(void)
+ 		write(gRecorder, &time, sizeof(timespec));
+ 		gr_write_frame_to_file(gRecorder);
+ 	}
++	GUI_PROF_BEGIN(prof_flip);
+ 	gr_flip();
++	GUI_PROF_END(prof_flip, flip);
++#ifdef TW_GUI_PROFILE
++	gprof.frames++;
++#endif
+ }
+ 
+ void rapidxml::parse_error_handler(const char *what, void *where)
+@@ -138,7 +252,7 @@ public:
+ 	}
+ 
+ 	// process input events. returns true if any event was received.
+-	bool processInput(int timeout_ms);
++	bool processInput(int timeout_us);
+ 
+ 	void handleDrag();
+ 
+@@ -182,10 +296,10 @@ private:
+ InputHandler input_handler;
+ 
+ 
+-bool InputHandler::processInput(int timeout_ms)
++bool InputHandler::processInput(int timeout_us)
+ {
+ 	input_event ev;
+-	int ret = ev_get(&ev, timeout_ms);
++	int ret = ev_get_us(&ev, timeout_us);
+ 
+ 	if (ret < 0)
+ 	{
+@@ -687,12 +801,14 @@ static void ors_command_read()
+ 
+ // Get and dispatch input events until it's time to draw the next frame
+ // This special function will return immediately the first time, but then
+-// always returns 1/30th of a second (or immediately if called later) from
+-// the last time it was called
++// always returns 1/TW_FRAMERATE of a second (or immediately if called later)
++// from the last time it was called
+ static void loopTimer(int input_timeout_ms)
+ {
+ 	static timespec lastCall;
+ 	static int initialized = 0;
++	const long frame_ns = 1000000000L / TW_FRAMERATE;
++	int input_timeout_us = input_timeout_ms * 1000;
+ 
+ 	if (!initialized)
+ 	{
+@@ -703,7 +819,10 @@ static void loopTimer(int input_timeout_ms)
+ 
+ 	do
+ 	{
+-		bool got_event = input_handler.processInput(input_timeout_ms); // get inputs but don't send drag notices
++#ifdef TW_GUI_PROFILE
++		gprof.loop_iters++;
++#endif
++		bool got_event = input_handler.processInput(input_timeout_us); // get inputs but don't send drag notices
+ 		timespec curTime;
+ 		clock_gettime(CLOCK_MONOTONIC, &curTime);
+ 
+@@ -711,22 +830,38 @@ static void loopTimer(int input_timeout_ms)
+ 
+ 		// This is really 2 or TW_FRAMERATE times per second
+ 		// As long as we get events, increase the timeout so we can catch up with input
+-		long timeout = got_event ? 500000000 : (1.0 / TW_FRAMERATE * 1000000000);
++		long timeout = got_event ? 500000000 : frame_ns;
+ 
+ 		if (diff.tv_sec || diff.tv_nsec > timeout)
+ 		{
+ 			// int32_t input_time = TWFunc::timespec_diff_ms(lastCall, curTime);
+ 			// LOGINFO("loopTimer(): %u ms, count: %u\n", input_time, count);
+ 
+-			lastCall = curTime;
++			// keep a fixed frame schedule (instead of restarting it from
++			// whenever we woke up) unless we fell behind by a whole frame,
++			// otherwise the GUI drifts slower than the display refresh
++			if (!diff.tv_sec && diff.tv_nsec < 2 * frame_ns) {
++				lastCall.tv_nsec += frame_ns;
++				if (lastCall.tv_nsec >= 1000000000L) {
++					lastCall.tv_sec++;
++					lastCall.tv_nsec -= 1000000000L;
++				}
++			} else {
++				lastCall = curTime;
++			}
+ 			input_handler.handleDrag(); // send only drag notices if needed
+ 			return;
+ 		}
+ 
+-		// We need to sleep some period time microseconds
+-		//unsigned int sleepTime = 33333 -(diff.tv_nsec / 1000);
+-		//usleep(sleepTime); // removed so we can scan for input
+-		input_timeout_ms = 0;
++		// Don't spin on poll() with a zero timeout until the frame is due:
++		// drain pending events without waiting, otherwise sleep in poll()
++		// until the next event or the frame deadline,
++		// whichever comes first. Hold/repeat timers are still checked on
++		// every wakeup, i.e. at least once per frame.
++		if (got_event)
++			input_timeout_us = 0;
++		else
++			input_timeout_us = (frame_ns - diff.tv_nsec + 999) / 1000;
+ 	} while (1);
+ }
+ 
+@@ -758,7 +893,12 @@ static int runPages(const char *page_name, const int stop_on_page_done)
+ 
+ 	for (;;)
+ 	{
++#ifdef TW_GUI_PROFILE
++		gui_prof_report();
++#endif
++		GUI_PROF_BEGIN(prof_loop);
+ 		loopTimer(input_timeout_ms);
++		GUI_PROF_END(prof_loop, loop);
+ 		FD_ZERO(&fdset);
+ 		timeout.tv_sec = 0;
+ 		timeout.tv_usec = 1;
+@@ -786,7 +926,9 @@ static int runPages(const char *page_name, const int stop_on_page_done)
+ 
+ 		if (!gForceRender.get_value())
+ 		{
++			GUI_PROF_BEGIN(prof_update);
+ 			int ret = PageManager::Update();
++			GUI_PROF_END(prof_update, update);
+ 			if (ret == 0)
+ 				++idle_frames;
+ 			else if (ret == -2)
+@@ -797,8 +939,13 @@ static int runPages(const char *page_name, const int stop_on_page_done)
+ 			input_timeout_ms = idle_frames > 15 ? 1000 : 0;
+ 
+ #ifndef PRINT_RENDER_TIME
+-			if (ret > 1)
++			// partial updates (ret == 1, objects that drew themselves in
++			// Update) need the previous frame in the draw buffer
++			if (ret > 1 || (ret == 1 && gr_draw_buffer_count() > 1)) {
++				GUI_PROF_BEGIN(prof_render);
+ 				PageManager::Render();
++				GUI_PROF_END(prof_render, render);
++			}
+ 
+ 			if (ret > 0)
+ 				flip();
+@@ -825,7 +972,9 @@ static int runPages(const char *page_name, const int stop_on_page_done)
+ 		else
+ 		{
+ 			gForceRender.set_value(0);
++			GUI_PROF_BEGIN(prof_render);
+ 			PageManager::Render();
++			GUI_PROF_END(prof_render, render);
+ 			flip();
+ 			input_timeout_ms = 0;
+ 		}
+diff --git a/gui/libguitwrp_defaults.go b/gui/libguitwrp_defaults.go
+index 92b16321..b28c70f2 100644
+--- a/gui/libguitwrp_defaults.go
++++ b/gui/libguitwrp_defaults.go
+@@ -277,6 +277,10 @@ func globalFlags(ctx android.BaseContext) []string {
+ 	if getMakeVars(ctx, "AB_OTA_UPDATER") == "true" {
+ 		cflags = append(cflags, "-DAB_OTA_UPDATER=1")
+ 	}
++
++	if getMakeVars(ctx, "TW_GUI_PROFILE") == "true" {
++		cflags = append(cflags, "-DTW_GUI_PROFILE")
++	}
+ 	return cflags
+ }
+ 
+diff --git a/gui/pages.cpp b/gui/pages.cpp
+index b1825757..78217bcc 100755
+--- a/gui/pages.cpp
++++ b/gui/pages.cpp
+@@ -42,6 +42,7 @@
+ 
+ #include <string>
+ #include <algorithm>
++#include <typeinfo>
+ 
+ 
+ #include <ziparchive/zip_archive.h>
+@@ -554,6 +555,11 @@ bool Page::ProcessNode(xml_node<>* page, std::vector<xml_node<>*> *templates, in
+ 	return true;
+ }
+ 
++#ifdef TW_GUI_PROFILE
++long long gui_prof_now_us(void);
++void gui_prof_add_object(const char* type, long long us);
++#endif
++
+ int Page::Render(void)
+ {
+ 	// Render background
+@@ -564,6 +570,9 @@ int Page::Render(void)
+ 	std::vector<RenderObject*>::iterator iter;
+ 	for (iter = mRenders.begin(); iter != mRenders.end(); iter++)
+ 	{
++#ifdef TW_GUI_PROFILE
++		prof_start = gui_prof_now_us();
++#endif
+ 		if ((*iter)->Render())
+ 			LOGERR("A render request has failed.\n");
+ 	}
+diff --git a/minuitwrp/events.cpp b/minuitwrp/events.cpp
+index e497df62..710dad40 100644
+--- a/minuitwrp/events.cpp
++++ b/minuitwrp/events.cpp
+@@ -18,7 +18,8 @@
+ #include <stdlib.h>
+ #include <fcntl.h>
+ #include <dirent.h>
+-#include <sys/poll.h>
++#include <poll.h>
++#include <time.h>
+ #include <limits.h>
+ #include <linux/input.h>
+ #include <sys/types.h>
+@@ -809,6 +810,12 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+ }
+ 
+ int ev_get(struct input_event *ev, int timeout_ms)
++{
++    return ev_get_us(ev, timeout_ms < 0 ? -1 : timeout_ms * 1000);
++}
++
++// same as ev_get(), with the timeout in microseconds (< 0 waits forever)
++int ev_get_us(struct input_event *ev, int timeout_us)
+ {
+     int r;
+     unsigned n;
+@@ -829,7 +836,10 @@ int ev_get(struct input_event *ev, int timeout_ms)
+         lastInputStat = curr;
+     }
+ 
+-    r = poll(ev_fds, ev_count, timeout_ms);
++    struct timespec ts;
++    ts.tv_sec = timeout_us / 1000000;
++    ts.tv_nsec = (timeout_us % 1000000) * 1000;
++    r = ppoll(ev_fds, ev_count, timeout_us < 0 ? NULL : &ts, NULL);
+ 
+     if(r > 0) {
+         for(n = 0; n < ev_count; n++) {
+diff --git a/minuitwrp/graphics.cpp b/minuitwrp/graphics.cpp
+index 1bcc19f9..e7922310 100644
+--- a/minuitwrp/graphics.cpp
++++ b/minuitwrp/graphics.cpp
+@@ -60,6 +60,11 @@ static unsigned char gr_current_g = 255;
+ static unsigned char gr_current_b = 255;
+ 
+ GRSurface* gr_draw = NULL;
++int gr_draw_buffers = 1; // set by backends that rotate draw buffers
++
++#ifdef TW_GUI_PROFILE
++struct gr_flip_prof gr_flip_stats;
++#endif
+ 
+ static GGLContext *gr_context = 0;
+ GGLSurface gr_mem_surface;
+@@ -432,6 +437,11 @@ int gr_init(void)
+     return 0;
+ }
+ 
++int gr_draw_buffer_count(void)
++{
++    return gr_draw_buffers;
++}
++
+ void gr_exit(void)
+ {
+     gr_backend->exit(gr_backend);
+diff --git a/minuitwrp/graphics_drm.cpp b/minuitwrp/graphics_drm.cpp
+index 6fe399d9..668e68fb 100644
+--- a/minuitwrp/graphics_drm.cpp
++++ b/minuitwrp/graphics_drm.cpp
+@@ -43,12 +43,14 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include <pthread.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
+ #include <sys/types.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include <string>
+@@ -373,6 +375,28 @@ static void drm_page_flip_handler(int fd __unused, unsigned int frame __unused,
+   flip_pending = false;
+ }
+ 
++// The memcpy into the dumb buffer and the commit run on a separate thread,
++// while the GUI draws the next frame into the other of two draw buffers. The
++// GUI only waits for that thread before reusing the buffer it is reading.
++static GRSurface *draw_bufs[2];
++static int draw_index;
++static bool flip_thread_ok = false;
++static pthread_mutex_t flip_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t flip_cond = PTHREAD_COND_INITIALIZER;
++static GRSurface *flip_job = nullptr; // frame the flip thread has to present
++
++extern int gr_draw_buffers;
++
++// wait until the flip thread is idle
++static void drm_flip_sync() {
++  if (!flip_thread_ok)
++    return;
++  pthread_mutex_lock(&flip_lock);
++  while (flip_job)
++    pthread_cond_wait(&flip_cond, &flip_lock);
++  pthread_mutex_unlock(&flip_lock);
++}
++
+ static void drm_wait_flip() {
+   if (!flip_pending)
+     return;
+@@ -754,6 +778,8 @@ static void update_plane_fb() {
+ 
+ }
+ 
++static void drm_start_flip_thread();
++
+ static GRSurface* drm_init(minui_backend* backend __unused) {
+   drmModeRes* res = nullptr;
+ 
+@@ -952,6 +978,8 @@ static GRSurface* drm_init(minui_backend* backend __unused) {
+ 
+   drm_blank(nullptr, false);
+ 
++  drm_start_flip_thread();
++
+   return draw_buf;
+ }
+ 
+@@ -959,7 +987,104 @@ static GRSurface* drm_flip(minui_backend* backend __unused) {
+     memcpy(drm_surfaces[current_buffer]->base.data,
+             draw_buf->data, draw_buf->height * draw_buf->row_bytes);
+     update_plane_fb();
++#ifdef TW_GUI_PROFILE
++    long long t2 = prof_now_us();
++    gr_flip_stats.count++;
++    prof_add(t0 - tw, &gr_flip_stats.wait_us, &gr_flip_stats.wait_max_us);
++    prof_add(t1 - t0, &gr_flip_stats.copy_us, &gr_flip_stats.copy_max_us);
++    prof_add(t2 - t1, &gr_flip_stats.commit_us, &gr_flip_stats.commit_max_us);
++#endif
+     current_buffer = 1 - current_buffer;
++}
++
++static void *drm_flip_thread(void *arg __unused) {
++  pthread_mutex_lock(&flip_lock);
++  for (;;) {
++    while (!flip_job)
++      pthread_cond_wait(&flip_cond, &flip_lock);
++    GRSurface *job = flip_job;
++    pthread_mutex_unlock(&flip_lock);
++    drm_present(job);
++    pthread_mutex_lock(&flip_lock);
++    flip_job = nullptr;
++    pthread_cond_broadcast(&flip_cond);
++  }
++  return nullptr;
++}
++
++static void drm_start_flip_thread() {
++#ifdef TW_GUI_PROFILE
++  // tells whether rendering straight into the dumb buffers could pay off:
++  // they are usually mapped write-combined, i.e. very slow to read back
++  {
++    const size_t len = 2 * 1024 * 1024;
++    const unsigned char *bufs[2] = { drm_surfaces[1]->base.data, draw_buf->data };
++    long long us[2];
++    uint64_t sum = 0;
++    for (int b = 0; b < 2; b++) {
++      long long t = prof_now_us();
++      const volatile uint64_t *p = (const volatile uint64_t *)bufs[b];
++      for (size_t i = 0; i < len / 8; i++)
++        sum += p[i];
++      us[b] = prof_now_us() - t;
++    }
++    printf("drm: reading 2 MB takes %lld us from a dumb buffer, %lld us from malloc memory (%llu)\n",
++           us[0], us[1], (unsigned long long)(sum & 1));
++  }
++#endif
++  for (int i = 0; i < 2; i++)
++    row_hashes[i] = (uint64_t *)calloc(draw_buf->height, sizeof(uint64_t));
++  if (!row_hashes[0] || !row_hashes[1]) {
++    free(row_hashes[0]);
++    free(row_hashes[1]);
++    row_hashes[0] = row_hashes[1] = nullptr;
++  }
++
++  draw_bufs[0] = draw_buf;
++  draw_bufs[1] = (GRSurface *)malloc(sizeof(GRSurface));
++  if (!draw_bufs[1])
++    return;
++  memcpy(draw_bufs[1], draw_buf, sizeof(GRSurface));
++  draw_bufs[1]->data = (unsigned char *)calloc(draw_buf->height * draw_buf->row_bytes, 1);
++  if (!draw_bufs[1]->data) {
++    free(draw_bufs[1]);
++    return;
++  }
++  pthread_t thread;
++  if (pthread_create(&thread, nullptr, drm_flip_thread, nullptr)) {
++    printf("drm: failed to start the flip thread\n");
++    free(draw_bufs[1]->data);
++    free(draw_bufs[1]);
++    return;
++  }
++  pthread_detach(thread);
++  draw_index = 0;
++  flip_thread_ok = true;
++  gr_draw_buffers = 2;
++  printf("drm: flipping on a separate thread with 2 draw buffers\n");
++}
++
++static GRSurface* drm_flip(minui_backend* backend __unused) {
++    if (!flip_thread_ok) {
++        drm_present(draw_buf);
++        return draw_buf;
++    }
++
++#ifdef TW_GUI_PROFILE
++    long long t0 = prof_now_us();
++#endif
++    // the other draw buffer is free once the previous frame has been copied
++    drm_flip_sync();
++#ifdef TW_GUI_PROFILE
++    prof_add(prof_now_us() - t0, &gr_flip_stats.gui_wait_us, &gr_flip_stats.gui_wait_max_us);
++#endif
++    pthread_mutex_lock(&flip_lock);
++    flip_job = draw_bufs[draw_index];
++    pthread_cond_broadcast(&flip_cond);
++    pthread_mutex_unlock(&flip_lock);
++
++    draw_index = 1 - draw_index;
++    draw_buf = draw_bufs[draw_index];
+     return draw_buf;
+ }
+ 
+diff --git a/minuitwrp/include/minuitwrp/minui.h b/minuitwrp/include/minuitwrp/minui.h
+index 5dbbf726..444f6644 100644
+--- a/minuitwrp/include/minuitwrp/minui.h
++++ b/minuitwrp/include/minuitwrp/minui.h
+@@ -46,6 +46,23 @@ int gr_fb_height(void);
+ gr_pixel *gr_fb_data(void);
+ void gr_flip(void);
+ void gr_fb_blank(bool blank);
++// Number of buffers the GUI draws into in turn. With more than one, a buffer
++// handed out by gr_flip() does not hold the previous frame, so partial
++// updates are not possible.
++int gr_draw_buffer_count(void);
++
++#ifdef TW_GUI_PROFILE
++// time spent in the backend flip (filled in by the drm backend)
++struct gr_flip_prof {
++    int count;
++    long long copy_us, copy_max_us;     // memcpy of the draw buffer
++    long long commit_us, commit_max_us; // drmModeAtomicCommit()
++    long long wait_us, wait_max_us;     // waiting for the previous flip
++    long long gui_wait_us, gui_wait_max_us; // GUI waiting for the flip thread
++    long long rows_copied, rows_total;  // rows that differed from the dumb buffer
++};
++extern struct gr_flip_prof gr_flip_stats;
++#endif
+ 
+ void gr_color(unsigned char r, unsigned char g, unsigned char b, unsigned char a);
+ void gr_clip(int x, int y, int w, int h);
+@@ -93,6 +110,7 @@ struct input_event;
+ int ev_init(void);
+ void ev_exit(void);
+ int ev_get(struct input_event *ev, int timeout_ms);
++int ev_get_us(struct input_event *ev, int timeout_us);
+ int ev_has_mouse(void);
+ 
+ // Resources
+diff --git a/minuitwrp/libminuitwrp_defaults.go b/minuitwrp/libminuitwrp_defaults.go
+index 8af11e62..c07cae83 100644
+--- a/minuitwrp/libminuitwrp_defaults.go
++++ b/minuitwrp/libminuitwrp_defaults.go
+@@ -37,6 +37,10 @@ func globalFlags(ctx android.BaseContext) []string {
+ 		cflags = append(cflags, "-DHAS_DRM")
+ 	}
+ 
++	if getMakeVars(ctx, "TW_GUI_PROFILE") == "true" {
++		cflags = append(cflags, "-DTW_GUI_PROFILE")
++	}
++
+ 	var pixelFormat = strings.Replace(getMakeVars(ctx, "TARGET_RECOVERY_FORCE_PIXEL_FORMAT"), "\"", "", -1)
+ 
+ 	switch pixelFormat {
+diff --git a/orangefox_soong.mk b/orangefox_soong.mk
+index cd0fc7c3..19a727a6 100644
+--- a/orangefox_soong.mk
++++ b/orangefox_soong.mk
+@@ -20,5 +20,6 @@
+ 
+ # additional soong variables
+ EXPORT_TO_SOONG += \
+-   OF_LANDSCAPE_MODE
++   OF_LANDSCAPE_MODE \
++   TW_GUI_PROFILE
+ #

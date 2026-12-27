@@ -1,0 +1,148 @@
+From a4dc4b7e186eafae8021ec602d89b6811f7c49a5 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 14/19] restore: optional atomic /data restore (off by default)
+
+fox_restore_atomic=1 remounts /data with F2FS checkpoint=disable before
+the restore and commits it (checkpoint=enable) only after every archive
+was extracted, the way vold commits an OTA: if the restore fails or the
+phone loses power, a reboot brings /data back to its previous state.
+It needs enough free space on /data for the restore while the old data
+still exists; that check runs before anything is wiped. Disabled by
+default; not tested on a device yet.
+---
+ partitionmanager.cpp | 99 +++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 98 insertions(+), 1 deletion(-)
+
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index 9766bb40..c823044a 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -1505,6 +1505,80 @@ bool TWPartitionManager::Restore_Partition(PartitionSettings *part_settings) {
+ 	return true;
+ }
+ 
++// F2FS checkpoint=disable/enable on the mounted /data, the way vold commits
++// a user data checkpoint (system/vold/Checkpoint.cpp cp_commitChanges) and
++// fs_mgr retries disabling it with a growing GC allowance (fs_mgr.cpp __mount).
++// While checkpointing is disabled, unmounting or losing power brings the file
++// system back to how it was when it was disabled.
++static bool Remount_Data_Checkpoint(bool disable, string& error) {
++	Fstab mounts;
++	FstabEntry *rec;
++	string opts;
++	int ret = -1;
++
++	if (!android::fs_mgr::ReadFstabFromFile("/proc/mounts", &mounts) ||
++			(rec = android::fs_mgr::GetEntryForMountPoint(&mounts, "/data")) == NULL) {
++		error = "/data is not mounted";
++		return false;
++	}
++	if (rec->fs_type != "f2fs") {
++		error = "/data is " + rec->fs_type + ", not f2fs";
++		return false;
++	}
++	if (!disable) {
++		opts = rec->fs_options + ",checkpoint=enable";
++		ret = mount(rec->blk_device.c_str(), "/data", "none", MS_REMOUNT | rec->flags, opts.c_str());
++	} else {
++		for (int allowance = 0; allowance <= 100; allowance += 10) {
++			opts = rec->fs_options + ",checkpoint=disable:" + std::to_string(allowance) + "%";
++			ret = mount(rec->blk_device.c_str(), "/data", "none", MS_REMOUNT | rec->flags, opts.c_str());
++			if (ret == 0 || errno != EAGAIN)
++				break;
++			LOGINFO("checkpoint=disable:%i%% needs more GC, retrying\n", allowance);
++		}
++		if (ret != 0 && errno == EINVAL) {
++			opts = rec->fs_options + ",checkpoint=disable";
++			ret = mount(rec->blk_device.c_str(), "/data", "none", MS_REMOUNT | rec->flags, opts.c_str());
++		}
++	}
++	if (ret != 0) {
++		error = string("remount ") + opts + ": " + strerror(errno);
++		return false;
++	}
++	LOGINFO("Remounted /data (%s) with %s\n", rec->blk_device.c_str(), opts.c_str());
++	return true;
++}
++
++// fox_restore_atomic=1: checks that /data can be restored as one F2FS
++// transaction and disables checkpointing; nothing has been wiped yet.
++static bool Begin_Atomic_Data_Restore(TWPartition *data, const string& Restore_File_System, unsigned long long restore_size) {
++	struct statfs st;
++	string error;
++
++	PartitionManager.Mount_By_Path("/metadata", false);
++	if (data == NULL || !data->Is_Mounted() || data->Current_File_System != "f2fs" || Restore_File_System != data->Current_File_System) {
++		error = "/data must be mounted f2fs and the backup made from f2fs";
++	} else if (TWFunc::Path_Exists("/metadata/vold/checkpoint")) {
++		// an OTA is waiting for its own checkpoint to be committed or rolled back
++		error = "an Android update checkpoint is pending (/metadata/vold/checkpoint)";
++	} else if (statfs("/data", &st) != 0) {
++		error = string("statfs: ") + strerror(errno);
++	} else if ((unsigned long long)st.f_bavail * st.f_bsize < restore_size + restore_size / 10 + 1024ULL * 1024 * 1024) {
++		// blocks freed by the wipe stay unusable until the commit
++		error = "not enough free space: " + std::to_string((unsigned long long)st.f_bavail * st.f_bsize / 1048576) + " MB free, " +
++			std::to_string((restore_size + restore_size / 10) / 1048576 + 1024) + " MB needed";
++	} else {
++		sync();
++		gui_msg("atomic_restore_start=Disabling F2FS checkpoints on /data (this may take a minute)...");
++		if (Remount_Data_Checkpoint(true, error)) {
++			gui_msg(Msg(msg::kHighlight, "atomic_restore_on=/data is restored as one transaction: until the restore is committed, a reboot returns /data to its current state."));
++			return true;
++		}
++	}
++	gui_msg(Msg(msg::kError, "atomic_restore_unavailable=Atomic restore of /data is not possible: {1}. Nothing was wiped; set fox_restore_atomic to 0 to restore without it.")(error));
++	return false;
++}
++
+ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 	PartitionSettings part_settings;
+ 	int check_digest, verify_archives;
+@@ -1564,6 +1638,10 @@ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 				verify_list.push_back(Backup_Archive(Full_Filename, part_settings.Part->Is_File_System(part_settings.Part->Get_Restore_File_System(&part_settings))));
+ 				part_settings.partition_count++;
+ 				part_settings.total_restore_size += part_settings.Part->Get_Restore_Size(&part_settings);
++				if (part_settings.Part->Mount_Point == "/data") {
++					data_restore_size = part_settings.Part->Restore_Size;
++					data_restore_fs = part_settings.Part->Get_Restore_File_System(&part_settings);
++				}
+ 				if (part_settings.Part->Has_SubPartition) {
+ 					TWPartition *parentPart = part_settings.Part;
+ 					std::vector<TWPartition*>::iterator subpart;
+@@ -1623,8 +1701,17 @@ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 			if (part_settings.Part != NULL) {
+ 				TWPartition *restored = part_settings.Part;
+ 				part_settings.partition_count++;
+-				if (!Restore_Partition(&part_settings))
++				bool ok = Restore_Partition(&part_settings);
++				if (ok && verify_archives >= 2 && restored->Is_File_System(restored->Get_Restore_File_System(&part_settings))
++						&& !twrpDigestDriver::Verify_Restored_Files(part_settings.Backup_Folder + "/" + restored->Backup_FileName)) {
++					gui_msg(Msg(msg::kError, "restore_files_differ=Restored files of {1} differ from the backup.")(restored->Backup_Display_Name));
++					ok = false;
++				}
++				if (!ok) {
++					if (atomic_data)
++						gui_msg(Msg(msg::kError, "atomic_restore_failed=The restore failed and /data was not committed: reboot to bring /data back to how it was before the restore. Anything written to /data until then is discarded too."));
+ 					return false;
++				}
+ 			} else {
+ 				gui_msg(Msg(msg::kError, "restore_unable_locate=Unable to locate '{1}' partition for restoring.")(restore_path));
+ 			}
+@@ -1632,6 +1719,16 @@ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 			end_pos = Restore_List.find(";", start_pos);
+ 		}
+ 	}
++	if (atomic_data) {
++		// before anything below unmounts /data, which would roll it back
++		string error;
++		sync();
++		if (!Remount_Data_Checkpoint(false, error)) {
++			gui_msg(Msg(msg::kError, "atomic_restore_commit_fail=Unable to commit the restore of /data ({1}): a reboot will bring /data back to how it was before the restore.")(error));
++			return false;
++		}
++		gui_msg(Msg(msg::kHighlight, "atomic_restore_committed=Restore of /data committed."));
++	}
+ 	TWFunc::GUI_Operation_Text(TW_UPDATE_SYSTEM_DETAILS_TEXT, gui_parse_text("{@updating_system_details}"));
+ 	tw_set_default_metadata(Get_Android_Root_Path().c_str());
+ 	UnMount_By_Path(Get_Android_Root_Path(), false);

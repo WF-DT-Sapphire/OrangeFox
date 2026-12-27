@@ -1,0 +1,48 @@
+From edd1e1897c51b86317b71bb956358e36822585d8 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 09/19] init: run the BoringSSL self-test once and set its flag
+
+Every process that loads the 64-bit libcrypto runs the BoringSSL FIPS
+self-test (~21 ms on sapphire) unless /dev/boringssl/selftest/<module
+hash> exists. Android's init.rc creates it with boringssl_self_test64;
+the recovery init.rc did not, so each toybox/shell helper the recovery
+spawns paid the cost.
+
+Create /dev/boringssl/selftest in 'on init' and run a oneshot service
+(/system/bin/toybox true with BORINGSSL_SELF_TEST_CREATE_FLAG=true,
+exec_start) that leaves the flag. If SELinux or the exec fails, init
+logs it and boot continues.
+---
+ etc/init.rc | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/etc/init.rc b/etc/init.rc
+index 5c13ef74..77619a76 100644
+--- a/etc/init.rc
++++ b/etc/init.rc
+@@ -68,6 +68,14 @@ on init
+     # checker programs.
+     mkdir /dev/fscklogs 0770 root system
+ 
++    # Run the BoringSSL FIPS self test once with BORINGSSL_SELF_TEST_CREATE_FLAG
++    # set, so it leaves a flag file and every later process that loads
++    # libcrypto (toybox, i.e. most shell commands) skips it, ~20 ms each.
++    # Same as boringssl_self_test64 in the Android init.rc.
++    mkdir /dev/boringssl 0755 root root
++    mkdir /dev/boringssl/selftest 0755 root root
++    exec_start boringssl_self_test
++
+ on boot
+     ifup lo
+     hostname localhost
+@@ -211,3 +219,9 @@ on property:sys.usb.config=fastboot && property:sys.usb.ffs.ready=1 && property:
+     symlink /config/usb_gadget/g1/functions/ffs.fastboot /config/usb_gadget/g1/configs/b.1/f1
+     write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+     setprop sys.usb.state ${sys.usb.config}
++
++service boringssl_self_test /system/bin/toybox true
++    setenv BORINGSSL_SELF_TEST_CREATE_FLAG true # Any nonempty value counts as true
++    oneshot
++    disabled
++    seclabel u:r:recovery:s0

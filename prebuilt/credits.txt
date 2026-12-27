@@ -14,6 +14,10 @@ AGRADECIMIENTOS
 * Angel (Angelpro09xd)
   FirstKernel 6.18 para sapphire y ayuda tecnica.
   https://github.com/Angelpro09xd/FirstKernel-4-Sapphire
+* Allenbv (Filarh/ofox-sapphire-perf)
+  Patches de rendimiento e integridad: backups paralelos ~4x mas rapidos,
+  verificacion antes del restore, fs-verity, GUI 120 fps y screenshots.
+  https://github.com/Filarh/ofox-sapphire-perf
 * Agentes de IA (Claude/Anthropic, OpenCode)
   Apoyo en ingenieria, depuracion, pruebas QEMU y documentacion.
 * Allenbv y comunidad sapphire

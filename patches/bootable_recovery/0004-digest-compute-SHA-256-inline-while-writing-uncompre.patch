@@ -1,0 +1,241 @@
+From 988380b12cf191376684ce83b235379f42fb8ba0 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 04/19] digest: compute SHA-256 inline while writing
+ uncompressed archives
+
+The digest pass after a backup read every archive again. For
+uncompressed, unencrypted tar archives the SHA-256 is now computed on
+the bytes as they are written (tar_digest_begin()/tar_digest_end() in
+tarWrite.c) and the .sha2 file is written by closeTar().
+
+twrpDigestDriver::Write_Digest() keeps such a digest
+(Inline_Digest_Exists(): same file name, .sha2 not older than the
+archive) and only streams the archive when there is none, so compressed,
+encrypted and image backups are digested as before. The .sha2 format is
+the stock one.
+---
+ tarWrite.c           | 57 +++++++++++++++++++++++++++++++++++++-------
+ tarWrite.h           |  3 +++
+ twrpDigestDriver.cpp |  7 +++++-
+ twrpDigestDriver.hpp |  1 +
+ twrpTar.cpp          | 30 +++++++++++++++++++++++
+ twrpTar.hpp          |  2 ++
+ 6 files changed, 90 insertions(+), 10 deletions(-)
+
+diff --git a/tarWrite.c b/tarWrite.c
+index 3b626baa..8cc0a2aa 100644
+--- a/tarWrite.c
++++ b/tarWrite.c
+@@ -21,6 +21,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <openssl/sha.h>
+ #include "libtar/libtar.h"
+ #include "twcommon.h"
+ 
+@@ -81,6 +82,7 @@ void init_libtar_buffer(unsigned new_buff_size, int pipe_fd) {
+ }
+ 
+ void free_libtar_buffer(void) {
++	digest_active = 0;
+ 	if (buffer_status > 0)
+ 		free(write_buffer);
+ 	write_buffer = NULL;
+@@ -98,15 +100,52 @@ static int flush_write_buffer(int fd) {
+ 		LOGERR("Error writing tar file!\n");
+ 		return -1;
+ 	}
+-	if (flush == 1) {
+-		flush = 0;
+-		if (buffer_loc == 0) {
+-			// nothing to write
+-			return 0;
+-		}
+-		if (write(fd, write_buffer, buffer_loc) != (int)buffer_loc) {
+-			LOGERR("Error writing tar file!\n");
+-			buffer_loc = 0;
++	if (digest_active)
++		SHA256_Update(&digest_ctx, write_buffer, fs);
++	report_progress(fs);
++	return 0;
++}
++
++/* SHA-256 of the archive as it is written, so the digest pass does not
++   have to read the archive back; only the buffered (uncompressed) path
++   writes the archive itself and can do this */
++void tar_digest_begin(void) {
++	SHA256_Init(&digest_ctx);
++	digest_active = 1;
++}
++
++int tar_digest_end(char *hex, size_t hex_size) {
++	static const char digits[] = "0123456789abcdef";
++	unsigned char md[SHA256_DIGEST_LENGTH];
++	int i;
++
++	if (!digest_active || hex_size < SHA256_DIGEST_LENGTH * 2 + 1)
++		return -1;
++	digest_active = 0;
++	SHA256_Final(md, &digest_ctx);
++	for (i = 0; i < SHA256_DIGEST_LENGTH; i++) {
++		hex[i * 2] = digits[md[i] >> 4];
++		hex[i * 2 + 1] = digits[md[i] & 0xf];
++	}
++	hex[SHA256_DIGEST_LENGTH * 2] = '\0';
++	return 0;
++}
++
++ssize_t write_libtar_buffer(int fd, const void *buffer, size_t size) {
++	const unsigned char *src = (const unsigned char *) buffer;
++	size_t left = size;
++
++	if (write_buffer == NULL)
++		return -1;
++	while (left > 0) {
++		size_t room = buffer_size - buffer_loc;
++		size_t n = left < room ? left : room;
++
++		memcpy(write_buffer + buffer_loc, src, n);
++		buffer_loc += n;
++		src += n;
++		left -= n;
++		if (buffer_loc >= buffer_size && flush_write_buffer(fd) != 0)
+ 			return -1;
+ 	}
+ 	/* At the end of the tar file, libtar will add 2 blank blocks.
+diff --git a/tarWrite.h b/tarWrite.h
+index a63a0f03..11cc3ed5 100644
+--- a/tarWrite.h
++++ b/tarWrite.h
+@@ -25,6 +25,9 @@ void free_libtar_buffer();
+ writefunc_t write_libtar_buffer(int fd, const void *buffer, size_t size);
+ void flush_libtar_buffer(int fd);
+ 
++void tar_digest_begin(void);
++int tar_digest_end(char *hex, size_t hex_size);
++
+ void init_libtar_no_buffer(int pipe_fd);
+ writefunc_t write_libtar_no_buffer(int fd, const void *buffer, size_t size);
+ 
+diff --git a/twrpDigestDriver.cpp b/twrpDigestDriver.cpp
+index c02b9393..a964713f 100755
+--- a/twrpDigestDriver.cpp
++++ b/twrpDigestDriver.cpp
+@@ -135,8 +135,13 @@ bool twrpDigestDriver::Write_Digest(string Full_Filename) {
+ 
+ 	if (use_sha2) {
+ #ifndef TW_NO_SHA2_LIBRARY
+-		digest = new twrpSHA256();
+ 		digest_filename = Full_Filename + ".sha2";
++		if (Inline_Digest_Exists(Full_Filename, digest_filename)) {
++			LOGINFO("SHA2 Digest of %s was made while writing it\n", TWFunc::Get_Filename(Full_Filename).c_str());
++			gui_msg("digest_created= * Digest Created.");
++			return true;
++		}
++		digest = new twrpSHA256();
+ 		if (!stream_file_to_digest(Full_Filename, digest)) {
+ 			delete digest;
+ 			return false;
+diff --git a/twrpDigestDriver.hpp b/twrpDigestDriver.hpp
+index 5bb2872b..9b49f8d5 100755
+--- a/twrpDigestDriver.hpp
++++ b/twrpDigestDriver.hpp
+@@ -32,6 +32,7 @@ public:
+ 	static bool stream_file_to_digest(string filename, twrpDigest* digest); //Stream the file to twrpDigest
+ 	static int Run_Digest();				                //[f/d] generate digest for all added partitions
+ 	static std::vector<string> Split_Archive_Parts(string Full_Filename); // every thread/part of a split backup
++	static bool Inline_Digest_Exists(const string& Full_Filename, const string& digest_filename); // .sha2 made by twrpTar while writing
+ 
+ };
+ #endif //__TWRP_DIGEST_DRIVER
+diff --git a/twrpTar.cpp b/twrpTar.cpp
+index 8b54124f..ef066c98 100755
+--- a/twrpTar.cpp
++++ b/twrpTar.cpp
+@@ -44,6 +44,7 @@ extern "C" {
+ #include <sys/ioctl.h>
+ #include <zlib.h>
+ #include <semaphore.h>
++#include <openssl/sha.h>
+ #include "twrpTar.hpp"
+ #include "twcommon.h"
+ #include "variables.h"
+@@ -73,6 +74,7 @@ extern "C" {
+ using namespace std;
+ 
+ twrpTar::twrpTar(void) {
++	inline_digest = false;
+ 	use_encryption = 0;
+ 	userdata_encryption = 0;
+ 	use_compression = 0;
+@@ -678,6 +680,17 @@ int twrpTar::extractTarFork() {
+ 	return 0;
+ }
+ 
++// Digest uncompressed archives while writing them when a SHA-256 digest is
++// going to be generated anyway.
++bool twrpTar::Inline_Digest_Wanted() {
++#if defined(BUILD_TWRPTAR_MAIN) || defined(TW_NO_SHA2_LIBRARY)
++	return false;
++#else
++	int use_sha2 = 0;
++	DataManager::GetValue(TW_USE_SHA2, use_sha2);
++	return use_sha2 && part_settings->generate_digest && !part_settings->adbbackup;
++#endif
++}
+ 
+ // Number of threads that archive file contents; 1 keeps the classic single
+ // archive layout. tw_backup_threads: 0 = one per core (max 8), n = n threads.
+@@ -1215,6 +1228,9 @@ int twrpTar::createTar() {
+ 				gui_err("backup_error=Error creating backup.");
+ 				return -1;
+ 			}
++			inline_digest = Inline_Digest_Wanted();
++			if (inline_digest)
++				tar_digest_begin();
+ 		}
+ 	}
+ 	return 0;
+@@ -1469,6 +1485,20 @@ int twrpTar::closeTar() {
+ 		if (oaes_pid > 0 && TWFunc::Wait_For_Child(oaes_pid, &status, "openaes") != 0)
+ 			return -1;
+ 	}
++	if (inline_digest) {
++		// Same "<digest>  <file>" line twrpDigestDriver::Write_Digest makes,
++		// which then keeps it instead of reading the archive again
++		char hex[SHA256_DIGEST_LENGTH * 2 + 1];
++		inline_digest = false;
++		if (tar_digest_end(hex, sizeof(hex)) == 0) {
++			string digest_filename = tarfn + ".sha2";
++			string digest_str = string(hex) + "  " + TWFunc::Get_Filename(tarfn) + "\n";
++			if (TWFunc::write_to_file(digest_filename, digest_str))
++				tw_set_default_metadata(digest_filename.c_str());
++			else
++				LOGINFO("Unable to write '%s', the digest pass will make it\n", digest_filename.c_str());
++		}
++	}
+ 	free_libtar_buffer();
+ 	if (!part_settings->adbbackup) {
+ 		if (use_compression && !use_encryption) {
+diff --git a/twrpTar.hpp b/twrpTar.hpp
+index ca457fc9..73e4ad5e 100644
+--- a/twrpTar.hpp
++++ b/twrpTar.hpp
+@@ -76,6 +76,7 @@ private:
+ 	int addFile(string fn, bool include_root);
+ 	int entryExists(string entry);
+ 	int closeTar();
++	bool Inline_Digest_Wanted();
+ 	int removeEOT(string tarFile);
+ 	int extractTar();
+ 	string Strip_Root_Dir(string Path);
+@@ -93,6 +94,7 @@ private:
+ 	unsigned long long Archive_Current_Size;
+ 	unsigned long long Total_Backup_Size;
+ 	bool include_root_dir;
++	bool inline_digest;
+ 	TAR *t;
+ 	tartype_t tar_type; // Only used in createTar() but variable must persist while the tar is open
+ 	int fd;

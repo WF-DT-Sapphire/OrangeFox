@@ -1,0 +1,106 @@
+From 22ec3a001791040954c0b204ec2ad5472aa0e760 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 06/19] minuitwrp: queue DRM page flips with nonblocking atomic
+ commits
+
+drm_flip() did a blocking atomic commit, so the GUI thread waited for the
+vblank on every frame. Queue the flip with DRM_MODE_ATOMIC_NONBLOCK and
+DRM_MODE_PAGE_FLIP_EVENT and wait for the previous flip's event only
+before reusing its buffer (drm_wait_flip()); blank/exit wait for pending
+flips. Falls back to blocking commits if the driver rejects the
+nonblocking ones or no event arrives within 100 ms.
+---
+ minuitwrp/graphics_drm.cpp | 59 ++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 57 insertions(+), 2 deletions(-)
+
+diff --git a/minuitwrp/graphics_drm.cpp b/minuitwrp/graphics_drm.cpp
+index 99ebd284..6fe399d9 100644
+--- a/minuitwrp/graphics_drm.cpp
++++ b/minuitwrp/graphics_drm.cpp
+@@ -359,12 +359,53 @@ static int drm_enable_crtc(drmModeAtomicReqPtr atomic_req) {
+   return setup_pipeline(atomic_req);
+ }
+ 
++// Page flips are queued with a nonblocking atomic commit, so that the GUI can
++// render the next frame (into draw_buf) while the display waits for vblank.
++// Only the copy into the dumb buffer that is still being scanned out has to
++// wait for the flip to complete. Falls back to blocking commits for good if
++// the driver rejects them or never delivers the flip event.
++static bool flip_nonblock = true;
++static bool flip_pending = false;
++
++static void drm_page_flip_handler(int fd __unused, unsigned int frame __unused,
++                                  unsigned int sec __unused, unsigned int usec __unused,
++                                  void *data __unused) {
++  flip_pending = false;
++}
++
++static void drm_wait_flip() {
++  if (!flip_pending)
++    return;
++
++  drmEventContext evctx = {};
++  evctx.version = 2;
++  evctx.page_flip_handler = drm_page_flip_handler;
++  struct pollfd pfd = {};
++  pfd.fd = drm_fd;
++  pfd.events = POLLIN;
++  while (flip_pending) {
++    int ret = poll(&pfd, 1, 100);
++    if (ret < 0 && errno == EINTR)
++      continue;
++    if (ret <= 0) {
++      printf("No page flip event from drm, switching to blocking commits\n");
++      flip_nonblock = false;
++      flip_pending = false;
++      break;
++    }
++    drmHandleEvent(drm_fd, &evctx);
++  }
++}
++
+ static void drm_blank(minui_backend* backend __unused, bool blank) {
+   int ret = 0;
+ 
+   if (blank == current_blank_state)
+     return;
+ 
++  drm_flip_sync();
++  drm_wait_flip();
++
+   drmModeAtomicReqPtr atomic_req = drmModeAtomicAlloc();
+   if (!atomic_req) {
+      printf("Atomic Alloc failed\n");
+@@ -691,8 +732,20 @@ static void update_plane_fb() {
+ 
+   /* Commit changes */
+   int32_t ret;
+-  ret = drmModeAtomicCommit(drm_fd, atomic_req,
+-                 DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
++  if (flip_nonblock) {
++    ret = drmModeAtomicCommit(drm_fd, atomic_req,
++                   DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_NONBLOCK |
++                   DRM_MODE_PAGE_FLIP_EVENT, NULL);
++    if (!ret) {
++      flip_pending = true;
++    } else {
++      printf("Nonblocking atomic commit failed ret=%d, switching to blocking commits\n", ret);
++      flip_nonblock = false;
++    }
++  }
++  if (!flip_nonblock)
++    ret = drmModeAtomicCommit(drm_fd, atomic_req,
++                   DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+ 
+   drmModeAtomicFree(atomic_req);
+ 
+@@ -911,6 +964,8 @@ static GRSurface* drm_flip(minui_backend* backend __unused) {
+ }
+ 
+ static void drm_exit(minui_backend* backend __unused) {
++    drm_flip_sync();
++    drm_wait_flip();
+     drm_blank(nullptr, true);
+     drmModeDestroyPropertyBlob(drm_fd, crtc_res.mode_blob_id);
+     drm_destroy_surface(drm_surfaces[0]);

@@ -1,0 +1,267 @@
+From 4ed05c86a53475861ddebd90eb87360883790b44 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 03/19] twrpTar: write large tar backups as parallel archives
+
+A tar backup larger than 256 MiB (PARALLEL_BACKUP_MIN_SIZE) is now
+written by up to 8 threads (tw_backup_threads, default: number of cores),
+using the layout that extractTarFork() already restores: thread 0
+(win000, win001, ...) holds directories, symlinks and files with
+nlink > 1; threads 1..N (win100.., win200.., ...) hold the regular files,
+balanced by size. Each part is still split at MAX_ARCHIVE_SIZE.
+
+- Backup_Thread_Count(): 'twrp set tw_backup_threads 1' gives the classic
+  single-thread archive layout (for backups meant for other recoveries)
+- not used for ADB backups or encrypted backups (unchanged paths)
+- twrpDigestDriver: Split_Archive_Parts() lists every part of every
+  thread, so that Make_Digest() digests all of them
+
+Measured on sapphire (Redmi Note 13 4G, /data 37.9 GB, ~300k files,
+uncompressed, with digest): stock R11.3 621 s -> 151-163 s.
+---
+ twrpDigestDriver.cpp |  34 +++++---------
+ twrpDigestDriver.hpp |   2 +
+ twrpTar.cpp          | 108 +++++++++++++++++++++++++++++++++++++++++++
+ twrpTar.hpp          |   2 +
+ variables.h          |   2 +
+ 5 files changed, 125 insertions(+), 23 deletions(-)
+
+diff --git a/twrpDigestDriver.cpp b/twrpDigestDriver.cpp
+index d6cb101d..c02b9393 100755
+--- a/twrpDigestDriver.cpp
++++ b/twrpDigestDriver.cpp
+@@ -115,10 +115,7 @@ bool twrpDigestDriver::Check_Digest(string Full_Filename) {
+ 			sprintf(split_filename, "%s%03i", Full_Filename.c_str(), index);
+ 			if (!TWFunc::Path_Exists(split_filename))
+ 				break;
+-				LOGINFO("split_filename: %s\n", split_filename);
+-				if (!Check_File_Digest(split_filename))
+-					return false;
+-				index++;
++			parts.push_back(filename);
+ 		}
+ 		return true;
+ 	}
+@@ -192,25 +189,16 @@ bool twrpDigestDriver::Make_Digest(string Full_Filename) {
+ 		if (!Write_Digest(Full_Filename))
+ 			return false;
+ 	} else {
+-		char filename[512];
+-		int index = 0;
+-		sprintf(filename, "%s%03i", Full_Filename.c_str(), index);
+-		while (index < 1000) {
+-			string digest_src(filename);
+-			if (TWFunc::Path_Exists(filename)) {
+-				if (!Write_Digest(filename))
+-					return false;
+-				}
+-				else
+-					break;
+-				index++;
+-				sprintf(filename, "%s%03i", Full_Filename.c_str(), index);
+-			}
+-			if (index == 0) {
+-				LOGERR("Backup file: '%s' not found!\n", filename);
+-					return false;
+-			}
+-			gui_msg("digest_created= * Digest Created.");
++		std::vector<string> parts = Split_Archive_Parts(Full_Filename);
++		for (size_t i = 0; i < parts.size(); i++) {
++			if (!Write_Digest(parts[i]))
++				return false;
++		}
++		if (parts.empty()) {
++			LOGERR("Backup file: '%s' not found!\n", Full_Filename.c_str());
++			return false;
++		}
++		gui_msg("digest_created= * Digest Created.");
+ 	}
+ 	return true;
+ }
+diff --git a/twrpDigestDriver.hpp b/twrpDigestDriver.hpp
+index c3e828c4..5bb2872b 100755
+--- a/twrpDigestDriver.hpp
++++ b/twrpDigestDriver.hpp
+@@ -19,6 +19,7 @@
+ #ifndef __TWRP_DIGEST_DRIVER
+ #define __TWRP_DIGEST_DRIVER
+ #include <string>
++#include <vector>
+ #include "twrpDigest/twrpDigest.hpp"
+ 
+ class twrpDigestDriver {
+@@ -30,6 +31,7 @@ public:
+ 	static bool Make_Digest(string Full_Filename);				//Create the digest for a partition backup
+ 	static bool stream_file_to_digest(string filename, twrpDigest* digest); //Stream the file to twrpDigest
+ 	static int Run_Digest();				                //[f/d] generate digest for all added partitions
++	static std::vector<string> Split_Archive_Parts(string Full_Filename); // every thread/part of a split backup
+ 
+ };
+ #endif //__TWRP_DIGEST_DRIVER
+diff --git a/twrpTar.cpp b/twrpTar.cpp
+index 0a23feb3..8b54124f 100755
+--- a/twrpTar.cpp
++++ b/twrpTar.cpp
+@@ -31,6 +31,7 @@ extern "C" {
+ #include <string.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <algorithm>
+ #include <fstream>
+ #include <iostream>
+ #include <string>
+@@ -407,6 +408,20 @@ int twrpTar::createTarFork(pid_t *tar_fork_pid) {
+ 				_exit(-1);
+ 			}
+ 			file_count = (unsigned long long)(ret);
++			unsigned backup_threads = Backup_Thread_Count();
++			if (backup_threads > 1 && Total_Backup_Size > PARALLEL_BACKUP_MIN_SIZE && !part_settings->adbbackup) {
++				LOGINFO("Creating backup with %u threads...\n", backup_threads);
++				write(progress_pipe_fd, &file_count, sizeof(file_count));
++				write(progress_pipe_fd, &Total_Backup_Size, sizeof(Total_Backup_Size));
++				if (createParallel(&FileList, backup_threads) != 0 || Merge_Manifests() != 0) {
++					gui_err("backup_error=Error creating backup.");
++					close(progress_pipe[1]);
++					_exit(-1);
++				}
++				Write_Child_Report(backup_report);
++				close(progress_pipe[1]);
++				_exit(0);
++			}
+ 			// Create a backup
+ 			reg.setfn(tarfn);
+ 			reg.ItemList = &FileList;
+@@ -663,6 +678,97 @@ int twrpTar::extractTarFork() {
+ 	return 0;
+ }
+ 
++
++// Number of threads that archive file contents; 1 keeps the classic single
++// archive layout. tw_backup_threads: 0 = one per core (max 8), n = n threads.
++unsigned twrpTar::Backup_Thread_Count() {
++	int threads = 1;
++#ifndef BUILD_TWRPTAR_MAIN
++	threads = DataManager::GetIntValue("tw_backup_threads");
++#endif
++	if (threads <= 0)
++		threads = sysconf(_SC_NPROCESSORS_ONLN);
++	if (threads > 8)
++		threads = 8;
++	return threads < 1 ? 1 : threads;
++}
++
++// Splits an uncompressed or compressed (not encrypted) backup over several
++// archives written concurrently, in the layout extractTarFork() already
++// restores in parallel: archive thread 0 is extracted on its own first and
++// threads 1..8 afterwards, side by side. Thread 0 therefore gets every
++// directory (with its SELinux context and fscrypt policy), symlink and
++// multiply linked file, so the tree exists before any file contents land in
++// it; regular files are dealt to threads 1..count in contiguous runs of about
++// equal size, which keeps files of one directory together.
++int twrpTar::createParallel(std::vector<TarListStruct> *FileList, unsigned count) {
++	unsigned long long total_size = 0, assigned_size = 0;
++	std::vector<unsigned long long> file_sizes(FileList->size(), 0);
++	std::vector<bool> is_plain_file(FileList->size(), false);
++	twrpTar workers[9];
++	pthread_t worker_thread[9];
++	bool worker_started[9] = { false };
++	pthread_attr_t tattr;
++	void *thread_return;
++	struct stat st;
++	unsigned i;
++	int ret = 0;
++
++	for (i = 0; i < FileList->size(); i++) {
++		if (lstat(FileList->at(i).fn.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1) {
++			is_plain_file[i] = true;
++			file_sizes[i] = st.st_size;
++			total_size += st.st_size;
++		}
++	}
++	for (i = 0; i < FileList->size(); i++) {
++		if (!is_plain_file[i]) {
++			FileList->at(i).thread_id = 0;
++			continue;
++		}
++		unsigned long long slot = assigned_size * count / (total_size + 1);
++		FileList->at(i).thread_id = 1 + (unsigned)(slot < count ? slot : count - 1);
++		assigned_size += file_sizes[i];
++	}
++
++	if (pthread_attr_init(&tattr) || pthread_attr_setdetachstate(&tattr, PTHREAD_CREATE_JOINABLE)) {
++		LOGINFO("Unable to set up backup threads\n");
++		return -1;
++	}
++	for (i = 0; i <= count; i++) {
++		workers[i].setdir(tardir);
++		workers[i].setfn(tarfn);
++		workers[i].ItemList = FileList;
++		workers[i].thread_id = i;
++		workers[i].use_encryption = 0;
++		workers[i].use_compression = use_compression;
++		workers[i].split_archives = 1;
++		workers[i].progress_pipe_fd = progress_pipe_fd;
++		workers[i].part_settings = part_settings;
++		workers[i].want_manifest = true;
++		if (pthread_create(&worker_thread[i], &tattr, createList, (void*)&workers[i]) == 0) {
++			worker_started[i] = true;
++		} else {
++			LOGINFO("Unable to create backup thread %u, running it inline\n", i);
++			if (createList((void*)&workers[i]) != 0)
++				ret = -1;
++		}
++	}
++	pthread_attr_destroy(&tattr);
++	for (i = 0; i <= count; i++) {
++		if (!worker_started[i])
++			continue;
++		if (pthread_join(worker_thread[i], &thread_return) != 0 || (intptr_t)thread_return != 0) {
++			LOGINFO("Backup thread %u failed\n", i);
++			ret = -1;
++		}
++	}
++	for (i = 0; i <= count; i++)
++		manifest_changed += workers[i].manifest_changed;
++	LOGINFO("Parallel backup %s\n", ret == 0 ? "finished" : "failed");
++	return ret;
++}
++
+ int twrpTar::Generate_TarList(string Path, std::vector<TarListStruct> *TarList, unsigned long long *Target_Size, unsigned *thread_id) {
+ 	DIR* d;
+ 	struct dirent* de;
+@@ -833,7 +939,9 @@ int twrpTar::tarList(std::vector<TarListStruct> *TarList, unsigned thread_id) {
+ 				fs = 0; // Sending a 0 size to the pipe tells it to increment the file counter
+ 				write(progress_pipe_fd, &fs, sizeof(fs));
+ 			}
++#ifdef LIBTAR_VERBOSE
+ 			LOGINFO("addFile '%s' including root: %i\n", buf, include_root_dir);
++#endif
+ 			if (addFile(buf, include_root_dir) != 0) {
+ 				LOGINFO("Error adding file '%s' to '%s'\n", buf, tarfn.c_str());
+ 				gui_err("backup_error=Error creating backup.");
+diff --git a/twrpTar.hpp b/twrpTar.hpp
+index eb82fa88..ca457fc9 100644
+--- a/twrpTar.hpp
++++ b/twrpTar.hpp
+@@ -82,6 +82,8 @@ private:
+ 	int openTar();
+ 	int Generate_TarList(string Path, std::vector<TarListStruct> *TarList, unsigned long long *Target_Size, unsigned *thread_id);
+ 	static void* createList(void *cookie);
++	unsigned Backup_Thread_Count();
++	int createParallel(std::vector<TarListStruct> *FileList, unsigned count);
+ 	static void* extractMulti(void *cookie);
+ 	int tarList(std::vector<TarListStruct> *TarList, unsigned thread_id);
+ 	unsigned long long uncompressedSize(string filename);
+diff --git a/variables.h b/variables.h
+index 75f67683..550f520b 100644
+--- a/variables.h
++++ b/variables.h
+@@ -327,6 +327,8 @@ static int Fox_Current_ROM_IsMIUI = 0; // is the currently installed ROM a MIUI
+ 
+ // define maximum number of archives
+ #define MAX_ARCHIVE_COUNT 247
++// tar backups larger than this are written by several threads (tw_backup_threads)
++#define PARALLEL_BACKUP_MIN_SIZE 268435456LLU
+ 
+ #ifndef CUSTOM_LUN_FILE
+ #define CUSTOM_LUN_FILE 	"/config/usb_gadget/g1/functions/mass_storage.0/lun.%d/file"

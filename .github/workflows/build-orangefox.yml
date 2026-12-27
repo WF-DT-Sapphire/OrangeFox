@@ -15,6 +15,10 @@ on:
         description: 'Publicar também como Release do GitHub'
         type: boolean
         default: false
+      apply_perf_patches:
+        description: 'Aplicar patches sapphire-perf (Allenbv) + fstab 120 Hz'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -96,6 +100,28 @@ jobs:
             https://github.com/${{ github.repository }}.git \
             "$HOME/fox_12.1/device/xiaomi/sapphire"
 
+      - name: Aplicar patches sapphire-perf (Allenbv) + fstab
+        if: ${{ inputs.apply_perf_patches }}
+        run: |
+          TREE="$HOME/fox_12.1"
+          DT="$TREE/device/xiaomi/sapphire"
+          apply_series() {
+            local dir="$1"; shift
+            local count=0
+            for p in "$@"; do
+              [ -f "$p" ] || { echo "::error::patch nao encontrado: $p"; exit 1; }
+              git -C "$TREE/$dir" apply --check "$p" || { echo "::error::falha no check do patch: $p"; exit 1; }
+              git -C "$TREE/$dir" apply "$p" || { echo "::error::falha ao aplicar: $p"; exit 1; }
+              count=$((count + 1))
+            done
+            echo "-- $dir: $count patch(es) aplicado(s)"
+          }
+          shopt -s nullglob
+          apply_series bootable/recovery "$DT"/patches/bootable_recovery/*.patch
+          apply_series vendor/recovery   "$DT"/patches/vendor_recovery/*.patch
+          apply_series external/zlib     "$DT"/patches/external_zlib/*.patch
+          apply_series .                 "$DT"/patches/device_xiaomi_sapphire/*.patch
+
       - name: Compilar recovery
         # sem -e: o envsetup do Android retorna erro em comandos inofensivos
         shell: bash {0}
@@ -125,6 +151,22 @@ jobs:
           msg=$( { grep -m8 -A8 -E 'FAILED:|error:|ninja: |Error [0-9]' build.log | head -50; echo ...; tail -25 build.log; } )
           msg=${msg//'%'/'%25'}
           echo "::error::${msg//$'\n'/'%0A'}"
+
+      - name: Auditar ramdisk, tema Black e patches
+        if: ${{ inputs.apply_perf_patches }}
+        run: |
+          O="$HOME/fox_12.1/out/target/product/sapphire"
+          R="$O/recovery/root"
+          ko_count=$(find "$R" -name '*.ko' | wc -l)
+          echo "-- Modulos .ko no ramdisk: $ko_count"
+          [ "$ko_count" -eq 0 ] || { echo "::error::ramdisk nao e module-less"; exit 1; }
+          grep -q 'name="theme_style" value="Black"' "$R/twres/themes/style.xml" || { echo "::error::tema Black nao aplicado"; exit 1; }
+          [ -f "$R/twres/credits.txt" ] || { echo "::error::credits.txt ausente"; exit 1; }
+          for s in verifybackup verifyfiles screenshot; do
+            strings "$R/system/bin/recovery" | grep -q "$s" || { echo "::error::binario recovery sem '$s'"; exit 1; }
+          done
+          nm -D "$R/system/lib64/libtar.so" | grep -q 'tar_fsverity_enable' || { echo "::error::libtar.so sem suporte a fs-verity"; exit 1; }
+          echo "-- Auditoria OK: 0 .ko, tema Black, credits, verifybackup/verifyfiles/screenshot, fs-verity"
 
       - name: Preparar saídas e SHA-256
         id: out

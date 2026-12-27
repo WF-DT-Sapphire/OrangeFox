@@ -1,0 +1,793 @@
+From d980df901d800b71028498782a039b1aa91ceaea Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 13/19] backup: per-file manifest; 'twrp verifyfiles'
+
+With fox_backup_manifest=1 (default) a tar backup also writes
+"<backup>.manifest": every regular file with size, mode, owner, mtime,
+SELinux context and the SHA-256 of the bytes archived, recorded through
+libtar content hooks while the file is read (tar_content_hooks_t). Files
+that changed while they were being read are counted and reported.
+
+- fox_verify_archives=2 checks the archive contents against the manifest
+  before the restore and the restored files after it
+- 'twrp verifyfiles <folder>': compare the files on the device with a
+  backup's manifests
+- the manifest is ignored by stock restores (unknown suffix)
+---
+ libtar/append.c        |  29 +++--
+ libtar/libtar.h        |  11 ++
+ libtar/util.c          |  25 ++++
+ openrecoveryscript.cpp |  10 ++
+ partitionmanager.cpp   |  35 ++++++
+ partitions.hpp         |   1 +
+ twrpDigestDriver.cpp   | 162 ++++++++++++++++++++++++-
+ twrpDigestDriver.hpp   |   1 +
+ twrpTar.cpp            | 260 ++++++++++++++++++++++++++++++++++++++++-
+ twrpTar.hpp            |  35 ++++++
+ 10 files changed, 560 insertions(+), 9 deletions(-)
+
+diff --git a/libtar/append.c b/libtar/append.c
+index bd119644..848925dd 100755
+--- a/libtar/append.c
++++ b/libtar/append.c
+@@ -373,6 +373,8 @@ tar_append_regfile(TAR *t, const char *realname)
+ 	int64_t size;
+ 	ssize_t j;
+ 	int rv = -1;
++	const tar_content_hooks_t *hooks = tar_get_content_hooks();
++	struct stat before, after;
+ 
+ 	buf = tar_io_buffer();
+ 	if (buf == NULL)
+@@ -391,6 +393,15 @@ tar_append_regfile(TAR *t, const char *realname)
+ 		return -1;
+ 	}
+ 
++	if (hooks != NULL)
++	{
++		if (fstat(filefd, &before) != 0)
++			memset(&before, 0, sizeof(before));
++		hooks->begin(hooks->cookie, t, realname);
++	}
++
++	/* copy in TAR_IO_CHUNK pieces; the archive layout is unchanged since
++	   only the final piece is short and it is zero-padded to a block */
+ 	size = th_get_size(t);
+ 	while (size > 0)
+ 	{
+@@ -407,19 +418,23 @@ tar_append_regfile(TAR *t, const char *realname)
+ 			goto fail;
+ 		}
+ 		memset(buf + j, 0, padded - j);
++		if (hooks != NULL)
++			hooks->data(hooks->cookie, buf, want);
+ 		if ((*((t)->type->writefunc))((t)->fd, buf, padded) != (ssize_t)padded)
+ 			goto fail;
+ 		size -= want;
+ 	}
+ 
+-	if (i > 0)
++	if (hooks != NULL)
+ 	{
+-		j = read(filefd, &block, i);
+-		if (j == -1)
+-			goto fail;
+-		memset(&(block[i]), 0, T_BLOCKSIZE - i);
+-		if (tar_block_write(t, &block) == -1)
+-			goto fail;
++		/* like GNU tar: size and mtime as archived, before and after reading */
++		int changed = fstat(filefd, &after) != 0
++			|| before.st_size != th_get_size(t)
++			|| before.st_mtime != th_get_mtime(t)
++			|| after.st_size != before.st_size
++			|| after.st_mtim.tv_sec != before.st_mtim.tv_sec
++			|| after.st_mtim.tv_nsec != before.st_mtim.tv_nsec;
++		hooks->end(hooks->cookie, t, realname, changed);
+ 	}
+ 
+ 	/* success! */
+diff --git a/libtar/libtar.h b/libtar/libtar.h
+index 2f2d1f28..f26d9bbb 100755
+--- a/libtar/libtar.h
++++ b/libtar/libtar.h
+@@ -119,6 +119,17 @@ typedef struct
+ }
+ TAR;
+ 
++/* Optional callbacks, per thread, for the contents of regular files as
++   tar_append_regfile() archives them: begin before the first byte, data for
++   every piece exactly as it goes into the archive, end after the last piece
++   with changed != 0 if the file's size or mtime moved while it was read. */
++typedef struct
++{
++	void (*begin)(void *cookie, TAR *t, const char *realname);
++	void (*data)(void *cookie, const void *buf, size_t len);
++	void (*end)(void *cookie, TAR *t, const char *realname, int changed);
++	void *cookie;
++}
+ /* constant values for the TAR options field */
+ #define TAR_GNU			 1	/* use GNU extensions */
+ #define TAR_VERBOSE		 2	/* output file info to stdout */
+diff --git a/libtar/util.c b/libtar/util.c
+index 22bc45ce..414b58b6 100644
+--- a/libtar/util.c
++++ b/libtar/util.c
+@@ -35,6 +35,31 @@ tar_io_buffer(void)
+ 	return buf;
+ }
+ 
++
++static __thread const tar_content_hooks_t *content_hooks;
++
++void
++tar_set_content_hooks(const tar_content_hooks_t *hooks)
++{
++	content_hooks = hooks;
++}
++
++
++const tar_content_hooks_t *
++tar_get_content_hooks(void)
++{
++	return content_hooks;
++}
++
++
++static __thread const tar_extract_hooks_t *extract_hooks;
++
++void
++tar_set_extract_hooks(const tar_extract_hooks_t *hooks)
++{
++	extract_hooks = hooks;
++}
++
+ ssize_t
+ tar_read_fully(readfunc_t readfunc, int fd, void *buf, size_t len)
+ {
+diff --git a/openrecoveryscript.cpp b/openrecoveryscript.cpp
+index e6d85fdb..fa8e67c2 100755
+--- a/openrecoveryscript.cpp
++++ b/openrecoveryscript.cpp
+@@ -323,6 +323,16 @@ int OpenRecoveryScript::run_script_file(void) {
+ 					ret_val = 1;
+ 				else
+ 					gui_msg("done=Done.");
++			} else if (strcmp(command, "verifyfiles") == 0) {
++				// verifyfiles <folder>: compare the files on the device with the backup's manifests
++				string folder = value;
++				PartitionManager.Mount_All_Storage();
++				if (!folder.empty() && folder[0] != '/')
++					folder = DataManager::GetStrValue(TW_BACKUPS_FOLDER_VAR) + "/" + folder;
++				if (folder.empty() || !PartitionManager.Verify_Files_Folder(folder))
++					ret_val = 1;
++				else
++					gui_msg("done=Done.");
+ 			} else if (strcmp(command, "set_active") == 0) {
+ 			#ifdef AB_OTA_UPDATER
+ 				string aSlot = PartitionManager.Get_Active_Slot_Suffix();
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index cb9b5069..9766bb40 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -1621,6 +1621,7 @@ int TWPartitionManager::Run_Restore(const string& Restore_Name) {
+ 
+ 			part_settings.Part = Find_Partition_By_Path(restore_path);
+ 			if (part_settings.Part != NULL) {
++				TWPartition *restored = part_settings.Part;
+ 				part_settings.partition_count++;
+ 				if (!Restore_Partition(&part_settings))
+ 					return false;
+@@ -1695,6 +1696,40 @@ bool TWPartitionManager::Verify_Backup_Folder(const string& Backup_Folder) {
+ 		gui_msg(Msg(msg::kError, "verify_backup_fail=[BACKUP VERIFICATION FAILED]"));
+ 	return ret;
+ }
++
++// "twrp verifyfiles <folder>": compares the files on the device with the
++// manifests of a backup (right after the backup, or after a restore).
++bool TWPartitionManager::Verify_Files_Folder(const string& Backup_Folder) {
++	string Restore_List, restore_path;
++	size_t start_pos = 0, end_pos;
++	bool ret = true, any = false;
++
++	if (!TWFunc::Path_Exists(Backup_Folder)) {
++		gui_msg(Msg(msg::kError, "locate_backup_err=Unable to locate backup '{1}'")(Backup_Folder));
++		return false;
++	}
++	Set_Restore_Files(Backup_Folder);
++	DataManager::GetValue("tw_restore_list", Restore_List);
++	end_pos = Restore_List.find(";", start_pos);
++	while (end_pos != string::npos && start_pos < Restore_List.size()) {
++		restore_path = Restore_List.substr(start_pos, end_pos - start_pos);
++		TWPartition *Part = Find_Partition_By_Path(restore_path);
++		string Full_Filename = Part ? Backup_Folder + "/" + Part->Backup_FileName : "";
++		if (Part != NULL && TWFunc::Path_Exists(Full_Filename + ".manifest")) {
++			any = true;
++			if (!Part->Mount(true) || !twrpDigestDriver::Verify_Restored_Files(Full_Filename))
++				ret = false;
++		}
++		start_pos = end_pos + 1;
++		end_pos = Restore_List.find(";", start_pos);
++	}
++	if (!any) {
++		gui_msg(Msg(msg::kError, "no_manifest=No file manifest in '{1}'.")(Backup_Folder));
++		return false;
++	}
++	return ret;
++}
++
+ void TWPartitionManager::Set_Restore_Files(string Restore_Name) {
+ 	// Start with the default values
+ 	string Restore_List;
+diff --git a/partitions.hpp b/partitions.hpp
+index 39b501e9..93394fa6 100644
+--- a/partitions.hpp
++++ b/partitions.hpp
+@@ -375,6 +375,7 @@ public:
+ 	std::vector<users_struct>* Get_Users_List();                              // Returns pointer to list of users
+     	int Run_Restore(const string& Restore_Name);                              	  // Restores a backup
+ 	bool Verify_Backup_Folder(const string& Backup_Folder);                  // The checks a restore makes before wiping, digests included, without restoring
++	bool Verify_Files_Folder(const string& Backup_Folder);                   // Files on the device == the manifests of a backup
+ 	bool Write_ADB_Stream_Header(uint64_t partition_count);                   // Write ADB header over twrpbu FIFO
+ 	bool Write_ADB_Stream_Trailer();                                          // Write ADB trailer over twrpbu FIFO
+ 	void Set_Restore_Files(string Restore_Name);                              // Used to gather a list of available backup partitions for the user to select for a restore
+diff --git a/twrpDigestDriver.cpp b/twrpDigestDriver.cpp
+index 49819f1a..00761c32 100755
+--- a/twrpDigestDriver.cpp
++++ b/twrpDigestDriver.cpp
+@@ -495,9 +495,169 @@ bool twrpDigestDriver::Verify_Backup(const std::vector<Backup_Archive>& archives
+ 		gui_msg(Msg("verify_archives_ok=All {1} archives verified in {2} seconds.")(jobs.size())((int)(time(NULL) - start)));
+ 	return ret;
+ }
++
++namespace {
++
++struct Restored_Check_State {
++	const Backup_Manifest *manifest;
++	std::atomic<size_t> next;
++	std::atomic<size_t> done;
++	std::atomic<unsigned long long> bad;
++	std::atomic<unsigned> running;
++	std::mutex lock;
++	std::vector<string> messages;
++};
++
++// "" if the file on the device is the one in the manifest
++string Check_Restored_File(const Manifest_Entry& e, std::vector<unsigned char>& buf) {
++	static const char digits[] = "0123456789abcdef";
++	unsigned char md[SHA256_DIGEST_LENGTH];
++	struct stat st;
++	SHA256_CTX ctx;
++	ssize_t n;
++	string hex;
++
++	if (lstat(e.path.c_str(), &st) != 0)
++		return "missing";
++	if (!S_ISREG(st.st_mode))
++		return "not a regular file";
++	if ((unsigned long long)st.st_size != e.size)
++		return "size " + std::to_string(st.st_size) + ", expected " + std::to_string(e.size);
++	if ((st.st_mode & 07777) != (e.mode & 07777) || st.st_uid != e.uid || st.st_gid != e.gid)
++		return "mode or owner";
++	if ((unsigned long long)st.st_mtime != e.mtime)
++		return "mtime";
++	if (e.selinux != "-") {
++		char *con = NULL;
++		if (lgetfilecon(e.path.c_str(), &con) < 0)
++			return "no SELinux context";
++		bool same = e.selinux == con;
++		freecon(con);
++		if (!same)
++			return "SELinux context";
++	}
++	int fd = open(e.path.c_str(), O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return string("open: ") + strerror(errno);
++	SHA256_Init(&ctx);
++	while ((n = read(fd, buf.data(), buf.size())) != 0) {
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			close(fd);
++			return string("read: ") + strerror(errno);
++		}
++		SHA256_Update(&ctx, buf.data(), n);
++	}
++	close(fd);
++	SHA256_Final(md, &ctx);
++	for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
++		hex += digits[md[i] >> 4];
++		hex += digits[md[i] & 0xf];
++	}
++	return hex == e.sha256 ? "" : "contents";
++}
++
++void* Restored_Check_Thread(void *cookie) {
++	Restored_Check_State *state = (Restored_Check_State*) cookie;
++	std::vector<unsigned char> buf(1024 * 1024);
++	size_t i;
++
++	while ((i = state->next++) < state->manifest->entries.size()) {
++		const Manifest_Entry& e = state->manifest->entries[i];
++		string problem = Check_Restored_File(e, buf);
++		if (!problem.empty()) {
++			state->bad++;
++			std::lock_guard<std::mutex> guard(state->lock);
++			if (state->messages.size() < 20)
++				state->messages.push_back("'" + e.path + "': " + problem + (e.changed ? " (changed during the backup)" : ""));
++		}
++		state->done++;
++	}
++	state->running--;
++	return NULL;
++}
++
++} // namespace
++
++// Compares every regular file of "<backup>.manifest" with the file on the
++// device: type, size, mode, owner, mtime, SELinux context and SHA-256 of the
++// contents. Run after a restore (fox_verify_archives=2) or on its own
++// ("twrp verifyfiles <folder>").
++bool twrpDigestDriver::Verify_Restored_Files(const string& Full_Filename) {
++	string manifest_file = Full_Filename + ".manifest", error;
++	Backup_Manifest manifest;
++	Restored_Check_State state;
++	pthread_t threads[8];
++	unsigned created = 0, thread_count = sysconf(_SC_NPROCESSORS_ONLN);
++	time_t start = time(NULL);
++
++	if (!TWFunc::Path_Exists(manifest_file)) {
++		LOGINFO("No manifest '%s'\n", manifest_file.c_str());
+ 		return true;
+ 	}
+-	return Check_File_Digest(Full_Filename); // Single file archive
++	if (!manifest.Load(manifest_file, error)) {
++		gui_msg(Msg(msg::kError, "manifest_error=Unable to use '{1}': {2}")(manifest_file)(error));
++		return false;
++	}
++	gui_msg(Msg("verify_files=Comparing {1} files with '{2}'...")(manifest.entries.size())(manifest_file));
++	if (thread_count > 8)
++		thread_count = 8;
++	if (thread_count < 1)
++		thread_count = 1;
++	state.manifest = &manifest;
++	state.next = 0;
++	state.done = 0;
++	state.bad = 0;
++	state.running = 0;
++	for (unsigned t = 0; t < thread_count; t++) {
++		state.running++;
++		if (pthread_create(&threads[created], NULL, Restored_Check_Thread, &state) == 0)
++			created++;
++		else
++			state.running--;
++	}
++	if (created == 0) {
++		state.running++;
++		Restored_Check_Thread(&state);
++	}
++	while (state.running > 0) {
++		DataManager::SetProgress(manifest.entries.empty() ? 0.0 : (float)state.done / (float)manifest.entries.size());
++		usleep(250000);
++	}
++	for (unsigned t = 0; t < created; t++)
++		pthread_join(threads[t], NULL);
++	DataManager::SetProgress(0.0);
++
++	for (size_t i = 0; i < state.messages.size(); i++) {
++		if (i < 5)
++			gui_msg(Msg(msg::kError, "verify_file_fail=Differs: {1}")(state.messages[i]));
++		else
++			LOGINFO("Differs: %s\n", state.messages[i].c_str());
++	}
++	if (state.bad > 0) {
++		gui_msg(Msg(msg::kError, "verify_files_fail={1} of {2} files differ from the manifest.")((unsigned long long)state.bad)(manifest.entries.size()));
++		return false;
++	}
++	gui_msg(Msg("verify_files_ok=All {1} files match the manifest ({2} seconds).")(manifest.entries.size())((int)(time(NULL) - start)));
++	return true;
++}
++
++// twrpTar writes "<name>.sha2" right after closing an uncompressed archive;
++// it is current if it is not older than the archive and names this file.
++bool twrpDigestDriver::Inline_Digest_Exists(const string& Full_Filename, const string& digest_filename) {
++	struct stat archive_st, digest_st;
++	string line, expected_suffix = "  " + TWFunc::Get_Filename(Full_Filename);
++
++	if (stat(Full_Filename.c_str(), &archive_st) != 0 || stat(digest_filename.c_str(), &digest_st) != 0)
++		return false;
++	if (digest_st.st_mtime < archive_st.st_mtime)
++		return false;
++	if (TWFunc::read_file(digest_filename, line) != 0)
++		return false;
++	while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
++		line.pop_back();
++	return line.size() == 64 + expected_suffix.size() && line.compare(64, string::npos, expected_suffix) == 0;
+ }
+ 
+ bool twrpDigestDriver::Write_Digest(string Full_Filename) {
+diff --git a/twrpDigestDriver.hpp b/twrpDigestDriver.hpp
+index 7f8e517b..cf97ca7a 100755
+--- a/twrpDigestDriver.hpp
++++ b/twrpDigestDriver.hpp
+@@ -47,6 +47,7 @@ public:
+ 	static bool Check_Parts_List(const string& Full_Filename, std::vector<string>& parts); // parts on disk == parts written
+ 	static bool Verify_Backup(const std::vector<Backup_Archive>& archives, bool check_digest, bool check_structure,
+ 		bool check_manifest = false);                                   // every archive, in parallel, before anything is wiped
++	static bool Verify_Restored_Files(const string& Full_Filename);   // files on the device == <backup>.manifest
+ 	static bool Inline_Digest_Exists(const string& Full_Filename, const string& digest_filename); // .sha2 made by twrpTar while writing
+ 
+ };
+diff --git a/twrpTar.cpp b/twrpTar.cpp
+index 328d53fe..3e7a77d9 100755
+--- a/twrpTar.cpp
++++ b/twrpTar.cpp
+@@ -80,6 +80,9 @@ using namespace std;
+ twrpTar::twrpTar(void) {
+ 	inline_digest = false;
+ 	archive_selftest = false;
++	manifest = NULL;
++	manifest_changed = 0;
++	want_manifest = false;
+ 	use_encryption = 0;
+ 	userdata_encryption = 0;
+ 	use_compression = 0;
+@@ -438,6 +441,7 @@ int twrpTar::createTarFork(pid_t *tar_fork_pid) {
+ 			reg.setsize(Total_Backup_Size);
+ 			reg.progress_pipe_fd = progress_pipe_fd;
+ 			reg.part_settings = part_settings;
++			reg.want_manifest = true;
+ 			if (Total_Backup_Size > MAX_ARCHIVE_SIZE && !part_settings->adbbackup) {
+ 				gui_msg("split_backup=Breaking backup file into multiple archives...");
+ 				reg.split_archives = 1;
+@@ -452,6 +456,13 @@ int twrpTar::createTarFork(pid_t *tar_fork_pid) {
+ 				close(progress_pipe[1]);
+ 				_exit(-1);
+ 			}
++			manifest_changed = reg.manifest_changed;
++			if (Merge_Manifests() != 0) {
++				gui_err("backup_error=Error creating backup.");
++				close(progress_pipe[1]);
++				_exit(-1);
++			}
++			Write_Child_Report(backup_report);
+ 			close(progress_pipe[1]);
+ 			_exit(0);
+ 		}
+@@ -979,7 +990,16 @@ int twrpTar::tarList(std::vector<TarListStruct> *TarList, unsigned thread_id) {
+ 
+ void* twrpTar::createList(void *cookie) {
+ 	twrpTar* threadTar = (twrpTar*) cookie;
+-	if (threadTar->tarList(threadTar->ItemList, threadTar->thread_id) != 0) {
++	if (threadTar->Manifest_Wanted() && !threadTar->Start_Manifest()) {
++		gui_err("backup_error=Error creating backup.");
++		return (void*)-2;
++	}
++	int ret = threadTar->tarList(threadTar->ItemList, threadTar->thread_id);
++	if (threadTar->Finish_Manifest() != 0 && ret == 0) {
++		gui_err("backup_error=Error creating backup.");
++		ret = -1;
++	}
++	if (ret != 0) {
+ 		LOGINFO("ERROR tarList for thread ID %i\n", threadTar->thread_id);
+ 		return (void*)-2;
+ 	}
+@@ -1336,6 +1356,244 @@ int twrpTar::Verify_Archive(const string& filename, twrpDigest *digest, bool che
+ 	return result->error.empty() ? 0 : -1;
+ }
+ 
++static string Sha256_Hex(SHA256_CTX *ctx) {
++	static const char digits[] = "0123456789abcdef";
++	unsigned char md[SHA256_DIGEST_LENGTH];
++	string hex;
++
++	SHA256_Final(md, ctx);
++	for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
++		hex += digits[md[i] >> 4];
++		hex += digits[md[i] & 0xf];
++	}
++	return hex;
++}
++
++// Manifest fields are separated by tabs, one file per line
++static string Manifest_Escape(const char *str) {
++	string out;
++
++	for (; *str; str++) {
++		if (*str == '\\')
++			out += "\\\\";
++		else if (*str == '\t')
++			out += "\\t";
++		else if (*str == '\n')
++			out += "\\n";
++		else if (*str == '\r')
++			out += "\\r";
++		else
++			out += *str;
++	}
++	return out;
++}
++
++static string Manifest_Unescape(const string& str) {
++	string out;
++
++	for (size_t i = 0; i < str.size(); i++) {
++		if (str[i] == '\\' && i + 1 < str.size()) {
++			char c = str[++i];
++			out += c == 't' ? '\t' : c == 'n' ? '\n' : c == 'r' ? '\r' : c;
++		} else {
++			out += str[i];
++		}
++	}
++	return out;
++}
++
++#define MANIFEST_HEADER "# OrangeFox file manifest v1\n" \
++	"# sha256\tsize\tmode\tuid\tgid\tmtime\tchanged\tselinux\tarchive\tpath\tarchive_name ('=' same as path)\n"
++
++bool Backup_Manifest::Load(const string& filename, string& error) {
++	gzFile gz = gzopen(filename.c_str(), "rb");
++	std::vector<char> buf(65536);
++	string line;
++	int err = Z_OK;
++
++	entries.clear();
++	by_archive_name.clear();
++	if (gz == NULL) {
++		error = "unable to open " + filename;
++		return false;
++	}
++	while (gzgets(gz, buf.data(), buf.size()) != NULL) {
++		line += buf.data();
++		if (line.empty() || (line[line.size() - 1] != '\n' && !gzeof(gz)))
++			continue;
++		if (line[line.size() - 1] == '\n')
++			line.resize(line.size() - 1);
++		if (!line.empty() && line[0] != '#') {
++			std::vector<string> f = TWFunc::split_string(line, '\t', false);
++			Manifest_Entry e;
++			if (f.size() != 11) {
++				gzclose(gz);
++				error = "invalid line " + std::to_string(entries.size() + 1) + " in " + filename;
++				return false;
++			}
++			e.sha256 = f[0];
++			e.size = strtoull(f[1].c_str(), NULL, 10);
++			e.mode = strtoul(f[2].c_str(), NULL, 8);
++			e.uid = strtoul(f[3].c_str(), NULL, 10);
++			e.gid = strtoul(f[4].c_str(), NULL, 10);
++			e.mtime = strtoull(f[5].c_str(), NULL, 10);
++			e.changed = f[6] == "1";
++			e.selinux = Manifest_Unescape(f[7]);
++			e.archive = Manifest_Unescape(f[8]);
++			e.path = Manifest_Unescape(f[9]);
++			e.archive_name = f[10] == "=" ? e.path : Manifest_Unescape(f[10]);
++			by_archive_name[e.archive_name] = entries.size();
++			entries.push_back(e);
++		}
++		line.clear();
++	}
++	gzerror(gz, &err);
++	gzclose(gz);
++	if (err != Z_OK && err != Z_STREAM_END) {
++		// gzread checks the CRC-32 of the manifest itself
++		error = filename + " is damaged";
++		return false;
++	}
++	return true;
++}
++
++struct Manifest_Writer {
++	gzFile gz;
++	string filename;
++	SHA256_CTX ctx;
++	tar_content_hooks_t hooks;
++	bool failed;
++};
++
++// fox_backup_manifest (default 1): write "<backup>.manifest" for tar backups
++bool twrpTar::Manifest_Wanted() {
++#ifdef BUILD_TWRPTAR_MAIN
++	return false;
++#else
++	return want_manifest && !part_settings->adbbackup && !use_encryption
++		&& DataManager::GetIntValue(FOX_BACKUP_MANIFEST_VAR) != 0;
++#endif
++}
++
++// Each backup thread writes its files to "<backup>.manifest.t<thread>"; the
++// pieces are gzip members, joined into "<backup>.manifest" at the end.
++bool twrpTar::Start_Manifest() {
++	manifest = new Manifest_Writer;
++	manifest->filename = tarfn + ".manifest.t" + std::to_string(thread_id);
++	manifest->failed = false;
++	manifest->gz = gzopen(manifest->filename.c_str(), "wb1");
++	if (manifest->gz == NULL) {
++		LOGINFO("Unable to create '%s'\n", manifest->filename.c_str());
++		delete manifest;
++		manifest = NULL;
++		return false;
++	}
++	manifest->hooks.begin = Manifest_Begin;
++	manifest->hooks.data = Manifest_Data;
++	manifest->hooks.end = Manifest_End;
++	manifest->hooks.cookie = this;
++	tar_set_content_hooks(&manifest->hooks);
++	return true;
++}
++
++int twrpTar::Finish_Manifest() {
++	int ret = 0;
++
++	if (manifest == NULL)
++		return 0;
++	tar_set_content_hooks(NULL);
++	if (gzclose(manifest->gz) != Z_OK || manifest->failed) {
++		LOGINFO("Error writing '%s'\n", manifest->filename.c_str());
++		ret = -1;
++	}
++	delete manifest;
++	manifest = NULL;
++	return ret;
++}
++
++void twrpTar::Manifest_Begin(void *cookie, TAR *t __unused, const char *realname __unused) {
++	twrpTar *tar = (twrpTar*) cookie;
++	SHA256_Init(&tar->manifest->ctx);
++}
++
++void twrpTar::Manifest_Data(void *cookie, const void *buf, size_t len) {
++	twrpTar *tar = (twrpTar*) cookie;
++	SHA256_Update(&tar->manifest->ctx, buf, len);
++}
++
++void twrpTar::Manifest_End(void *cookie, TAR *t, const char *realname, int changed) {
++	twrpTar *tar = (twrpTar*) cookie;
++	char *stored = th_get_pathname(t);
++	char fields[160];
++	string line;
++
++	if (changed) {
++		tar->manifest_changed++;
++		LOGINFO("'%s' changed while it was backed up\n", realname);
++	}
++	snprintf(fields, sizeof(fields), "\t%llu\t%o\t%u\t%u\t%llu\t%i\t", (unsigned long long)th_get_size(t),
++		(unsigned)oct_to_int(t->th_buf.mode, sizeof(t->th_buf.mode)), (unsigned)oct_to_int(t->th_buf.uid, sizeof(t->th_buf.uid)),
++		(unsigned)oct_to_int(t->th_buf.gid, sizeof(t->th_buf.gid)), (unsigned long long)th_get_mtime(t), changed ? 1 : 0);
++	line = Sha256_Hex(&tar->manifest->ctx) + fields;
++	line += Manifest_Escape(t->th_buf.selinux_context ? t->th_buf.selinux_context : "-") + "\t";
++	line += Manifest_Escape(TWFunc::Get_Filename(tar->tarfn).c_str()) + "\t";
++	line += Manifest_Escape(realname) + "\t";
++	line += (stored && strcmp(stored, realname) != 0) ? Manifest_Escape(stored) : "=";
++	line += "\n";
++	if (gzwrite(tar->manifest->gz, line.data(), line.size()) != (int)line.size())
++		tar->manifest->failed = true;
++}
++
++// Joins the pieces of the backup threads into "<backup>.manifest"
++int twrpTar::Merge_Manifests() {
++	string final_name = tarfn + ".manifest";
++	std::vector<char> buf(VERIFY_IO_SIZE);
++	gzFile gz;
++	int out, ret = 0;
++
++#ifndef BUILD_TWRPTAR_MAIN
++	if (manifest_changed > 0)
++		gui_msg(Msg(msg::kWarning, "backup_files_changed={1} files changed while they were backed up (see the log).")(manifest_changed));
++#endif
++	if (!TWFunc::Path_Exists(tarfn + ".manifest.t0") && !TWFunc::Path_Exists(tarfn + ".manifest.t1"))
++		return 0;
++	gz = gzopen(final_name.c_str(), "wb1");
++	if (gz == NULL || gzputs(gz, MANIFEST_HEADER) < 0 || gzclose(gz) != Z_OK) {
++		LOGINFO("Unable to create '%s'\n", final_name.c_str());
++		return -1;
++	}
++	out = open(final_name.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
++	if (out < 0)
++		return -1;
++	for (int i = 0; i < 9; i++) {
++		string piece = tarfn + ".manifest.t" + std::to_string(i);
++		int in = open(piece.c_str(), O_RDONLY | O_CLOEXEC);
++		ssize_t n;
++		if (in < 0)
++			continue;
++		while ((n = read(in, buf.data(), buf.size())) > 0) {
++			if (write(out, buf.data(), n) != n) {
++				ret = -1;
++				break;
++			}
++		}
++		if (n < 0)
++			ret = -1;
++		close(in);
++		unlink(piece.c_str());
++	}
++	if (close(out) != 0)
++		ret = -1;
++#ifndef BUILD_TWRPTAR_MAIN
++	tw_set_default_metadata(final_name.c_str());
++#endif
++	if (ret != 0)
++		LOGINFO("Error writing '%s'\n", final_name.c_str());
++	else
++		LOGINFO("Wrote file manifest '%s'\n", final_name.c_str());
++	return ret;
++}
++
+ // fox_verify_archives (default 1): self-test compressed archives during the
+ // backup and read every archive through before a restore
+ bool twrpTar::Verify_Archives_Wanted() {
+diff --git a/twrpTar.hpp b/twrpTar.hpp
+index cb055b12..08c3c549 100644
+--- a/twrpTar.hpp
++++ b/twrpTar.hpp
+@@ -25,6 +25,7 @@ extern "C" {
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <fstream>
++#include <map>
+ #include <string>
+ #include <vector>
+ #include "exclude.hpp"
+@@ -53,6 +54,27 @@ struct Archive_Check {
+ 	unsigned long long trailing_bytes;   // non-zero bytes after the end-of-archive marker
+ 	string error;
+ };
++
++// One regular file of "<backup>.manifest", written while the file was archived
++struct Manifest_Entry {
++	string sha256;                       // of the contents as archived
++	unsigned long long size;
++	unsigned long long mtime;
++	unsigned mode, uid, gid;             // as in the tar header
++	bool changed;                        // size or mtime moved while it was read
++	string selinux;                      // "-" if none
++	string archive;                      // archive part that holds it
++	string path;                         // path on the device
++	string archive_name;                 // name in the tar header
++};
++
++class Backup_Manifest {
++public:
++	bool Load(const string& filename, string& error);
++	std::vector<Manifest_Entry> entries;
++	std::map<string, size_t> by_archive_name;
++};
++
+ struct thread_data_struct {
+ 	std::vector<TarListStruct> *TarList;
+ 	unsigned thread_id;
+@@ -70,6 +92,9 @@ public:
+ 	void setpassword(string pass);
+ 	unsigned long long get_size();
+ 	void Set_Archive_Type(Archive_Type archive_type);
++	static int Verify_Archive(const string& filename, twrpDigest *digest, bool check_structure, Archive_Check *result,
++		const Backup_Manifest *manifest = NULL, std::vector<size_t> *found = NULL);
++	static bool Verify_Archives_Wanted();
+ 
+ public:
+ 	int use_encryption;
+@@ -92,6 +117,13 @@ private:
+ 	int closeTar();
+ 	bool Inline_Digest_Wanted();
+ 	int Selftest_Archive();
++	bool Manifest_Wanted();
++	bool Start_Manifest();
++	int Finish_Manifest();
++	int Merge_Manifests();
++	static void Manifest_Begin(void *cookie, TAR *t, const char *realname);
++	static void Manifest_Data(void *cookie, const void *buf, size_t len);
++	static void Manifest_End(void *cookie, TAR *t, const char *realname, int changed);
+ 	int removeEOT(string tarFile);
+ 	int extractTar();
+ 	string Strip_Root_Dir(string Path);
+@@ -111,6 +143,9 @@ private:
+ 	bool include_root_dir;
+ 	bool inline_digest;
+ 	bool archive_selftest;
++	struct Manifest_Writer *manifest;         // this thread's part of <backup>.manifest
++	unsigned long long manifest_changed;      // files that changed while they were read
++	bool want_manifest;                       // set for the unencrypted backup paths
+ 	TAR *t;
+ 	tartype_t tar_type; // Only used in createTar() but variable must persist while the tar is open
+ 	int fd;

@@ -1,0 +1,58 @@
+From 8a3f7bc5173555fc97abf4cd01f2383a67f5e41c Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH] deflate: insert pending strings with the CRC hash when it is
+ active
+
+Backport of the Chromium fix for crbug.com/1316541 (commit
+2bd100e46361a459b41a29212ea8f97a4837a06c, Noel Gordon, 2022-04-30).
+
+With the SIMD CRC32 hash (arm64: -DCRC32_ARMV8_CRC32), longest_match()
+does not compare byte 2 of a match. fill_window() inserted the pending
+s->insert strings (after stored blocks or a preset dictionary, which pigz
+uses for every 128 KiB block) with the Rabin-Karp UPDATE_HASH(), putting
+them in the wrong hash chains; deflate could then emit a back-reference to
+bytes that do not match, i.e. a corrupt gzip stream with a wrong CRC.
+
+Seen as a corrupt part of a compressed OrangeFox /data backup (pigz 2.2.5
++ this libz): 'gzip -t' fails, the restore aborts halfway. Reproducible
+with a 2 MiB input, also with 'pigz -p 1' and '-9'.
+
+Insert the pending strings with insert_string() when the CRC hash is
+active, as upstream does. AOSP took a different route in Android 15
+(-DCHROMIUM_ZLIB_NO_CASTAGNOLI).
+---
+ deflate.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/deflate.c b/deflate.c
+index fc7ae45..b9f2ca3 100644
+--- a/deflate.c
++++ b/deflate.c
+@@ -1611,6 +1611,26 @@ local void fill_window_c(s)
+         s->lookahead += n;
+ 
+         /* Initialize the hash value now that we have some input: */
++        if (x86_cpu_enable_simd || arm_cpu_enable_crc32) {
++            /* CRC (Castagnoli) hashing is active: the pending s->insert
++             * strings must be inserted with the same hash function that
++             * deflate_*() and longest_match() use, i.e. insert_string().
++             * Inserting them with the Rabin-Karp UPDATE_HASH() puts them in
++             * the wrong hash chain, and longest_match() (which does not
++             * compare byte 2 when CRC hashing is on) can then emit a bogus
++             * match -> corrupt deflate stream. insert_string_simd() reads 4
++             * bytes, hence the '>' instead of '>='. */
++            if (s->lookahead + s->insert > MIN_MATCH) {
++                uInt str = s->strstart - s->insert;
++                while (s->insert) {
++                    insert_string(s, str);
++                    str++;
++                    s->insert--;
++                    if (s->lookahead + s->insert <= MIN_MATCH)
++                        break;
++                }
++            }
++        } else
+         if (s->lookahead + s->insert >= MIN_MATCH) {
+             uInt str = s->strstart - s->insert;
+             s->ins_h = s->window[str];

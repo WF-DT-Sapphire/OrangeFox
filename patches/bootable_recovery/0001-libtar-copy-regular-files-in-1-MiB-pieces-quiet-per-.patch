@@ -1,0 +1,457 @@
+From 516579f1061a0171ce18157a4921b0b0a8b0b49e Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 01/19] libtar: copy regular files in 1 MiB pieces, quiet
+ per-entry logging
+
+tar_append_regfile() and tar_extract_regfile() moved file contents one
+512-byte tar block per read()/write() call. A /data backup is ~300k files
+and ~38 GB, so the syscall count dominated the backup and restore time.
+
+- read/write file contents through a per-thread 1 MiB buffer
+  (TAR_IO_CHUNK, tar_io_buffer()), padding the last piece to the 512-byte
+  block size; the on-disk tar format is unchanged
+- tar_read_fully() helper for short reads from the archive
+- tarWrite.c: per-thread write buffer state (twrpTar runs one libtar
+  writer per backup thread), write_fully() loop
+- per-entry LOG_VERBOSE messages are compiled out unless LIBTAR_VERBOSE is
+  defined (one line per file for ~10^6 entries cost seconds)
+---
+ libtar/append.c  | 31 +++++++++++-----
+ libtar/extract.c | 40 +++++++++++++-------
+ libtar/libtar.h  | 17 +++++++++
+ libtar/util.c    | 55 +++++++++++++++++++++++++++
+ tarWrite.c       | 97 ++++++++++++++++++++++++++++++------------------
+ 5 files changed, 180 insertions(+), 60 deletions(-)
+
+diff --git a/libtar/append.c b/libtar/append.c
+index 225ae1ad..bd119644 100755
+--- a/libtar/append.c
++++ b/libtar/append.c
+@@ -124,7 +124,7 @@ tar_append_file(TAR *t, const char *realname, const char *savename)
+ 		if (lgetfilecon(realname, &selinux_context) >= 0)
+ 		{
+ 			t->th_buf.selinux_context = strdup(selinux_context);
+-			LOG("  ==> set selinux context: %s\n", selinux_context);
++			LOG_VERBOSE("  ==> set selinux context: %s\n", selinux_context);
+ 			freecon(selinux_context);
+ 		}
+ 		else
+@@ -170,7 +170,7 @@ tar_append_file(TAR *t, const char *realname, const char *savename)
+ 				|| strncmp((char *) tar_policy, user_de, sizeof(user_de) - 1) == 0 
+ 				|| strncmp((char *) tar_policy, system_de, sizeof(system_de)) == 0) {
+ 					memcpy(descriptor, tar_policy, size);
+-					LOG("found fscrypt policy '%s' - '%s' - '%s'\n", realname, descriptor, policy_hex);
++					LOG_VERBOSE("found fscrypt policy '%s' - '%s' - '%s'\n", realname, descriptor, policy_hex);
+ 				} else {
+ 					LOG("failed to match fscrypt tar policy for '%s' - '%s'\n", realname, policy_hex);
+ 					free(t->th_buf.fep);
+@@ -368,12 +368,16 @@ tar_append_eof(TAR *t)
+ int
+ tar_append_regfile(TAR *t, const char *realname)
+ {
+-	char block[T_BLOCKSIZE];
++	char *buf;
+ 	int filefd;
+-	int64_t i, size;
++	int64_t size;
+ 	ssize_t j;
+ 	int rv = -1;
+ 
++	buf = tar_io_buffer();
++	if (buf == NULL)
++		return -1;
++
+ #if defined(O_BINARY)
+ 	filefd = open(realname, O_RDONLY|O_BINARY);
+ #else
+@@ -388,17 +392,24 @@ tar_append_regfile(TAR *t, const char *realname)
+ 	}
+ 
+ 	size = th_get_size(t);
+-	for (i = size; i > T_BLOCKSIZE; i -= T_BLOCKSIZE)
++	while (size > 0)
+ 	{
+-		j = read(filefd, &block, T_BLOCKSIZE);
+-		if (j != T_BLOCKSIZE)
++		size_t want = size > TAR_IO_CHUNK ? TAR_IO_CHUNK : (size_t)size;
++		size_t padded = (want + T_BLOCKSIZE - 1) & ~((size_t)T_BLOCKSIZE - 1);
++
++		j = tar_read_fully(read, filefd, buf, want);
++		if (j == -1)
++			goto fail;
++		/* like the old block loop, a short final piece is zero-filled */
++		if (j != (ssize_t)want && (size_t)size != want)
+ 		{
+-			if (j != -1)
+-				errno = EINVAL;
++			errno = EINVAL;
+ 			goto fail;
+ 		}
+-		if (tar_block_write(t, &block) == -1)
++		memset(buf + j, 0, padded - j);
++		if ((*((t)->type->writefunc))((t)->fd, buf, padded) != (ssize_t)padded)
+ 			goto fail;
++		size -= want;
+ 	}
+ 
+ 	if (i > 0)
+diff --git a/libtar/extract.c b/libtar/extract.c
+index be989b03..8aac3274 100755
+--- a/libtar/extract.c
++++ b/libtar/extract.c
+@@ -211,8 +211,9 @@ tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
+ {
+ 	int64_t size, i;
+ 	ssize_t k;
++	size_t want;
+ 	int fdout;
+-	char buf[T_BLOCKSIZE];
++	char *buf;
+ 	const char *filename;
+ 	char *pn;
+ 
+@@ -226,6 +227,10 @@ tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
+ 		return -1;
+ 	}
+ 
++	buf = tar_io_buffer();
++	if (buf == NULL)
++		return -1;
++
+ 	pn = th_get_pathname(t);
+ 	filename = (realname ? realname : pn);
+ 	size = th_get_size(t);
+@@ -233,7 +238,7 @@ tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
+ 	if (mkdirhier(dirname(filename)) == -1)
+ 		return -1;
+ 
+-	LOG("  ==> extracting: %s (file size %" PRId64 " bytes)\n",
++	LOG_VERBOSE("  ==> extracting: %s (file size %" PRId64 " bytes)\n",
+ 			filename, size);
+ 
+ 	fdout = open(filename, O_WRONLY | O_CREAT | O_TRUNC
+@@ -249,11 +254,16 @@ tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
+ 		return -1;
+ 	}
+ 
+-	/* extract the file */
+-	for (i = size; i > 0; i -= T_BLOCKSIZE)
++	/* extract the file in TAR_IO_CHUNK pieces; each piece read from the
++	   archive includes the zero padding up to the next block */
++	for (i = size; i > 0; i -= want)
+ 	{
+-		k = tar_block_read(t, buf);
+-		if (k != T_BLOCKSIZE)
++		size_t padded;
++
++		want = i > TAR_IO_CHUNK ? TAR_IO_CHUNK : (size_t)i;
++		padded = (want + T_BLOCKSIZE - 1) & ~((size_t)T_BLOCKSIZE - 1);
++		k = tar_read_fully(t->type->readfunc, t->fd, buf, padded);
++		if (k != (ssize_t)padded)
+ 		{
+ 			if (k != -1)
+ 				errno = EINVAL;
+@@ -261,9 +271,8 @@ tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
+ 			return -1;
+ 		}
+ 
+-		/* write block to output file */
+-		if (write(fdout, buf,
+-			  ((i > T_BLOCKSIZE) ? T_BLOCKSIZE : i)) == -1)
++		/* write piece to output file */
++		if (tar_write_fully(fdout, buf, want) == -1)
+ 		{
+ 			close(fdout);
+ 			return -1;
+@@ -271,7 +280,10 @@ tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
+ 		else
+ 		{
+ 			if (*progress_fd != 0)
+-				write(*progress_fd, &progress_size, sizeof(progress_size));
++			{
++				unsigned long long fs = padded;
++				write(*progress_fd, &fs, sizeof(fs));
++			}
+ 		}
+ 	}
+ 
+@@ -353,7 +365,7 @@ tar_extract_hardlink(TAR * t, const char *realname, const char *prefix)
+ 	newtgt = strdup(linktgt);
+ 	sprintf(linktgt, "%s/%s", prefix, newtgt);
+ 
+-	LOG("  ==> extracting: %s (link to %s)\n", filename, linktgt);
++	LOG_VERBOSE("  ==> extracting: %s (link to %s)\n", filename, linktgt);
+ 
+ 	if (link(linktgt, filename) == -1)
+ 	{
+@@ -386,7 +398,7 @@ tar_extract_symlink(TAR *t, const char *realname)
+ 	if (unlink(filename) == -1 && errno != ENOENT)
+ 		return -1;
+ 
+-	LOG("  ==> extracting: %s (symlink to %s)\n",
++	LOG_VERBOSE("  ==> extracting: %s (symlink to %s)\n",
+ 	       filename, th_get_linkname(t));
+ 
+ 	if (symlink(th_get_linkname(t), filename) == -1)
+@@ -496,7 +508,7 @@ tar_extract_dir(TAR *t, const char *realname)
+ 	if (mkdirhier(dirname(filename)) == -1)
+ 		return -1;
+ 
+-	LOG("  ==> extracting: %s (mode %04o, directory)\n", filename,
++	LOG_VERBOSE("  ==> extracting: %s (mode %04o, directory)\n", filename,
+ 	       mode);
+ 
+ 	if (mkdir(filename, mode) == -1)
+@@ -564,7 +576,7 @@ tar_extract_dir(TAR *t, const char *realname)
+ 		char policy_hex[hex_size];
+ #ifdef DEBUG
+ 		bytes_to_hex(descriptor, size, policy_hex);
+-		LOG("tar_extract_dir(): restoring fscrypt policy %s to dir %s\n", (char *)policy_hex, realname);
++		LOG_VERBOSE("tar_extract_dir(): restoring fscrypt policy %s to dir %s\n", (char *)policy_hex, realname);
+ #endif
+ 		bool policy_lookup_error = false;
+ 		uint8_t binary_policy[size];
+diff --git a/libtar/libtar.h b/libtar/libtar.h
+index f42b2010..2f2d1f28 100755
+--- a/libtar/libtar.h
++++ b/libtar/libtar.h
+@@ -46,6 +46,13 @@ extern "C"
+ #define TH_POL_TYPE_DO_NOT_USE		'p'
+ 
+ #define LOG(...) printf("libtar: " __VA_ARGS__)
++/* per-entry messages: off by default, a /data backup has ~10^6 of them and
++   every one takes the stdout lock shared by all backup threads */
++#ifdef LIBTAR_VERBOSE
++#define LOG_VERBOSE(...) LOG(__VA_ARGS__)
++#else
++#define LOG_VERBOSE(...) do { } while (0)
++#endif
+ 
+ /* our version of the tar header structure */
+ struct tar_header
+@@ -295,6 +302,16 @@ void th_print_long_ls(TAR *t);
+ 
+ /***** util.c *************************************************************/
+ 
++/* size of the pieces regular file contents are copied in */
++#define TAR_IO_CHUNK (1024 * 1024)
++
++/* per-thread buffer of TAR_IO_CHUNK bytes, NULL if it can't be allocated */
++char *tar_io_buffer(void);
++
++/* read/write exactly len bytes unless EOF or error; returns bytes done or -1 */
++ssize_t tar_read_fully(readfunc_t readfunc, int fd, void *buf, size_t len);
++ssize_t tar_write_fully(int fd, const void *buf, size_t len);
++
+ /* hashing function for pathnames */
+ int path_hashfunc(char *key, int numbuckets);
+ 
+diff --git a/libtar/util.c b/libtar/util.c
+index c9048887..22bc45ce 100644
+--- a/libtar/util.c
++++ b/libtar/util.c
+@@ -21,6 +21,61 @@
+ # include <string.h>
+ #endif
+ 
++#include <stdlib.h>
++#include <unistd.h>
++
++
++char *
++tar_io_buffer(void)
++{
++	static __thread char *buf;
++
++	if (buf == NULL)
++		buf = (char *)malloc(TAR_IO_CHUNK);
++	return buf;
++}
++
++ssize_t
++tar_read_fully(readfunc_t readfunc, int fd, void *buf, size_t len)
++{
++	size_t done = 0;
++
++	while (done < len)
++	{
++		ssize_t n = (*readfunc)(fd, (char *)buf + done, len - done);
++		if (n == 0)
++			break;
++		if (n < 0)
++		{
++			if (errno == EINTR)
++				continue;
++			return -1;
++		}
++		done += n;
++	}
++	return done;
++}
++
++
++ssize_t
++tar_write_fully(int fd, const void *buf, size_t len)
++{
++	size_t done = 0;
++
++	while (done < len)
++	{
++		ssize_t n = write(fd, (const char *)buf + done, len - done);
++		if (n < 0)
++		{
++			if (errno == EINTR)
++				continue;
++			return -1;
++		}
++		done += n;
++	}
++	return done;
++}
++
+ 
+ /* hashing function for pathnames */
+ int
+diff --git a/tarWrite.c b/tarWrite.c
+index 98461452..3b626baa 100644
+--- a/tarWrite.c
++++ b/tarWrite.c
+@@ -16,6 +16,7 @@
+ 	along with TWRP.  If not, see <http://www.gnu.org/licenses/>.
+ */
+ 
++#include <errno.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -23,16 +24,48 @@
+ #include "libtar/libtar.h"
+ #include "twcommon.h"
+ 
+-int flush = 0, eot_count = -1;
+-unsigned char *write_buffer;
+-unsigned buffer_size = 4096;
+-unsigned buffer_loc = 0;
+-int buffer_status = 0;
+-int prog_pipe = -1;
+-const unsigned long long progress_size = (unsigned long long)(T_BLOCKSIZE);
++/*
++ * State is per thread: twrpTar runs one libtar writer per backup thread and
++ * each needs its own buffer. Writes are accepted in any size (libtar used to
++ * hand over 512-byte blocks only) and are flushed to disk in buffer_size
++ * chunks; progress is reported once per flush.
++ */
++#define TW_TAR_DEFAULT_BUFFER_SIZE (1024 * 1024)
++
++static __thread int eot_count = -1;
++static __thread unsigned char *write_buffer;
++static __thread unsigned buffer_size = TW_TAR_DEFAULT_BUFFER_SIZE;
++static __thread unsigned buffer_loc = 0;
++static __thread int buffer_status = 0;
++static __thread int prog_pipe = -1;
++static __thread SHA256_CTX digest_ctx;
++static __thread int digest_active = 0;
++static __thread uLong stream_crc;
++static __thread unsigned long long stream_size;
++static __thread int stream_crc_active = 0;
++
++static int write_fully(int fd, const void *buffer, size_t size) {
++	const unsigned char *ptr = (const unsigned char *) buffer;
++
++	while (size > 0) {
++		ssize_t written = write(fd, ptr, size);
++		if (written < 0) {
++			if (errno == EINTR)
++				continue;
++			return -1;
++		}
++		ptr += written;
++		size -= written;
++	}
++	return 0;
++}
++
++static void report_progress(unsigned long long fs) {
++	if (prog_pipe >= 0)
++		write(prog_pipe, &fs, sizeof(fs));
++}
+ 
+ void reinit_libtar_buffer(void) {
+-	flush = 0;
+ 	eot_count = -1;
+ 	buffer_loc = 0;
+ 	buffer_status = 1;
+@@ -43,34 +76,27 @@ void init_libtar_buffer(unsigned new_buff_size, int pipe_fd) {
+ 		buffer_size = new_buff_size;
+ 
+ 	reinit_libtar_buffer();
+-	write_buffer = (unsigned char*) malloc(sizeof(char *) * buffer_size);
++	write_buffer = (unsigned char*) malloc(buffer_size);
+ 	prog_pipe = pipe_fd;
+ }
+ 
+ void free_libtar_buffer(void) {
+ 	if (buffer_status > 0)
+ 		free(write_buffer);
++	write_buffer = NULL;
+ 	buffer_status = 0;
+ 	prog_pipe = -1;
+ }
+ 
+-ssize_t write_libtar_buffer(int fd, const void *buffer, size_t size) {
+-	void* ptr;
+-
+-	if (flush == 0) {
+-		ptr = write_buffer + buffer_loc;
+-		memcpy(ptr, buffer, size);
+-		buffer_loc += size;
+-		if (eot_count >= 0 && eot_count < 2)
+-			eot_count++;
+-			/* At the end of the tar file, libtar will add 2 blank blocks.
+-			   Once we have received both EOT blocks, we will immediately
+-			   write anything in the buffer to the file.
+-			*/
+-
+-		if (buffer_loc >= buffer_size || eot_count >= 2) {
+-			flush = 1;
+-		}
++static int flush_write_buffer(int fd) {
++	unsigned long long fs = (unsigned long long)(buffer_loc);
++
++	if (buffer_loc == 0)
++		return 0;
++	buffer_loc = 0;
++	if (write_fully(fd, write_buffer, fs) != 0) {
++		LOGERR("Error writing tar file!\n");
++		return -1;
+ 	}
+ 	if (flush == 1) {
+ 		flush = 0;
+@@ -82,17 +108,16 @@ ssize_t write_libtar_buffer(int fd, const void *buffer, size_t size) {
+ 			LOGERR("Error writing tar file!\n");
+ 			buffer_loc = 0;
+ 			return -1;
+-		} else {
+-			unsigned long long fs = (unsigned long long)(buffer_loc);
+-			write(prog_pipe, &fs, sizeof(fs));
+-			buffer_loc = 0;
+-			return size;
+-		}
+-	} else {
+-		return size;
+ 	}
+-	// Shouldn't ever get here
+-	return -1;
++	/* At the end of the tar file, libtar will add 2 blank blocks.
++	   Once we have received both EOT blocks, we will immediately
++	   write anything in the buffer to the file.
++	*/
++	if (eot_count >= 0 && eot_count < 2)
++		eot_count++;
++	if (eot_count >= 2 && flush_write_buffer(fd) != 0)
++		return -1;
++	return size;
+ }
+ 
+ void flush_libtar_buffer(int fd) {

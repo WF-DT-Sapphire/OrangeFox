@@ -1,0 +1,44 @@
+From 38e9d3e90cb8dc0d88f03361431ed0b3b9841d24 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 02/19] libtar: thread-local dirname()/basename() buffers
+
+libtar uses its own openbsd_dirname()/openbsd_basename() (NEED_DIRNAME),
+which return a pointer to a static buffer. tar_extract_*() calls
+mkdirhier(dirname(filename)), and twrpTar extracts multi-thread backups
+with several threads at once, so one thread can overwrite the path another
+thread is using: the restore may then create a stray directory or fail.
+
+Make the buffers __thread. This affects every multi-thread restore,
+including backups made by stock TWRP/OrangeFox with several threads.
+---
+ libtar/basename.c | 2 +-
+ libtar/dirname.c  | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/libtar/basename.c b/libtar/basename.c
+index 3f4d3158..3b9425ac 100644
+--- a/libtar/basename.c
++++ b/libtar/basename.c
+@@ -39,7 +39,7 @@ char *
+ openbsd_basename(path)
+ 	const char *path;
+ {
+-	static char bname[MAXPATHLEN];
++	static __thread char bname[MAXPATHLEN]; /* restore extracts from several threads */
+ 	register const char *endp, *startp;
+ 
+ 	/* Empty or NULL string gets treated as "." */
+diff --git a/libtar/dirname.c b/libtar/dirname.c
+index 31dbe13a..613323dc 100644
+--- a/libtar/dirname.c
++++ b/libtar/dirname.c
+@@ -39,7 +39,7 @@ char *
+ openbsd_dirname(path)
+ 	const char *path;
+ {
+-	static char bname[MAXPATHLEN];
++	static __thread char bname[MAXPATHLEN]; /* restore extracts from several threads */
+ 	register const char *endp;
+ 
+ 	/* Empty or NULL string gets treated as "." */

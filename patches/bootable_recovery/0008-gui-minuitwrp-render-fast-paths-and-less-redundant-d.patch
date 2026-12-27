@@ -1,0 +1,564 @@
+From 2ff66fa43591e727cb743a49d5f6eef632155219 Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 08/19] gui/minuitwrp: render fast paths and less redundant
+ drawing
+
+- graphics.cpp/truetype.cpp: direct 32 bpp fast paths for translucent
+  fills, image blits and text when there is no rotation, replacing the
+  per-pixel pixelflinger path (same blending result as pixelflinger,
+  including the alpha channel, so screenshots are unchanged)
+- objects/pages: GetOpaqueRect() lets a page skip painting the
+  background under a list that fills its area itself
+- list objects return 2 from Update() when they need a full page render
+- drm flip thread copies only the rows that changed since that dumb
+  buffer was last filled (per-row hashes); the dumb buffers are
+  write-combined, so the full-frame memcpy competed with rendering
+---
+ gui/fileselector.cpp       |   5 +-
+ gui/listbox.cpp            |   5 +-
+ gui/objects.hpp            |   7 ++
+ gui/pages.cpp              |  46 ++++++++++-
+ gui/partitionlist.cpp      |   5 +-
+ gui/scrolllist.cpp         |  12 +++
+ gui/terminal.cpp           |   5 +-
+ gui/textbox.cpp            |   5 +-
+ minuitwrp/graphics.cpp     | 151 +++++++++++++++++++++++++++++++++++++
+ minuitwrp/graphics_drm.cpp |  95 ++++++++++++++++++++++-
+ minuitwrp/truetype.cpp     |   6 ++
+ 11 files changed, 327 insertions(+), 15 deletions(-)
+
+diff --git a/gui/fileselector.cpp b/gui/fileselector.cpp
+index 152d750f..7499cd97 100644
+--- a/gui/fileselector.cpp
++++ b/gui/fileselector.cpp
+@@ -224,8 +224,9 @@ int GUIFileSelector::Update(void)
+ 
+ 	if (mUpdate) {
+ 		mUpdate = 0;
+-		if (Render() == 0)
+-			return 2;
++		// a return value of 2 makes the main loop render the whole page,
++		// including this list, so rendering it here as well was wasted
++		return 2;
+ 	}
+ 	return 0;
+ }
+diff --git a/gui/listbox.cpp b/gui/listbox.cpp
+index 426810be..20b77479 100644
+--- a/gui/listbox.cpp
++++ b/gui/listbox.cpp
+@@ -318,8 +318,9 @@ int GUIListBox::Update(void)
+ 
+ 	if (mUpdate) {
+ 		mUpdate = 0;
+-		if (Render() == 0)
+-			return 2;
++		// a return value of 2 makes the main loop render the whole page,
++		// including this list, so rendering it here as well was wasted
++		return 2;
+ 	}
+ 	return 0;
+ }
+diff --git a/gui/objects.hpp b/gui/objects.hpp
+index bdf35bd6..2de5066a 100644
+--- a/gui/objects.hpp
++++ b/gui/objects.hpp
+@@ -75,6 +75,10 @@ public:
+ 	// GetRenderPos - Returns the current position of the object
+ 	virtual int GetRenderPos(int& x, int& y, int& w, int& h) { x = mRenderX; y = mRenderY; w = mRenderW; h = mRenderH; return 0; }
+ 
++	// GetOpaqueRect - Returns true and the area if Render starts by filling it
++	//  with an opaque color (lets the page skip its background there)
++	virtual bool GetOpaqueRect(int& x __unused, int& y __unused, int& w __unused, int& h __unused) { return false; }
++
+ 	// SetRenderPos - Update the position of the object
+ 	//  Return 0 on success, <0 on error
+ 	virtual int SetRenderPos(int x, int y, int w = 0, int h = 0) { mRenderX = x; mRenderY = y; if (w || h) { mRenderW = w; mRenderH = h; } return 0; }
+@@ -580,6 +584,7 @@ public:
+ 	// Render - Render the full object to the GL surface
+ 	//  Return 0 on success, <0 on error
+ 	virtual int Render(void);
++	virtual bool GetOpaqueRect(int& x, int& y, int& w, int& h);
+ 
+ 	// Update - Update any UI component animations (called <= 30 FPS)
+ 	//  Return 0 if nothing to update, 1 on success and contiue, >1 if full render required, and <0 on error
+@@ -903,6 +908,8 @@ public:
+ 	// Render - Render the full object to the GL surface
+ 	//  Return 0 on success, <0 on error
+ 	virtual int Render(void);
++	// the slideout state decides what is drawn, keep the page background
++	virtual bool GetOpaqueRect(int& x __unused, int& y __unused, int& w __unused, int& h __unused) { return false; }
+ 
+ 	// Update - Update any UI component animations (called <= 30 FPS)
+ 	//  Return 0 if nothing to update, 1 on success and contiue, >1 if full render required, and <0 on error
+diff --git a/gui/pages.cpp b/gui/pages.cpp
+index 78217bcc..d73ef18c 100755
+--- a/gui/pages.cpp
++++ b/gui/pages.cpp
+@@ -562,9 +562,44 @@ void gui_prof_add_object(const char* type, long long us);
+ 
+ int Page::Render(void)
+ {
+-	// Render background
++#ifdef TW_GUI_PROFILE
++	long long prof_start = gui_prof_now_us();
++#endif
++	// Render background. If the first visible object starts by filling an
++	// opaque area (e.g. a file list), leave that part out: it would be
++	// overwritten right away, and the full screen fill is ~10 MB per frame.
++	int sw = gr_fb_width(), sh = gr_fb_height();
++	int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
++	for (std::vector<RenderObject*>::iterator it = mRenders.begin(); it != mRenders.end(); it++) {
++		RenderObject* obj = *it;
++		GUIObject* gobj = dynamic_cast<GUIObject*>(obj);
++		if (gobj && !gobj->isConditionTrue())
++			continue; // draws nothing
++		int ox, oy, ow, oh;
++		if (obj->GetOpaqueRect(ox, oy, ow, oh)) {
++			x0 = std::max(ox, 0);
++			y0 = std::max(oy, 0);
++			x1 = std::min(ox + ow, sw);
++			y1 = std::min(oy + oh, sh);
++		}
++		break;
++	}
+ 	gr_color(mBackground.red, mBackground.green, mBackground.blue, mBackground.alpha);
+-	gr_fill(0, 0, gr_fb_width(), gr_fb_height());
++	if (x0 < x1 && y0 < y1) {
++		if (y0 > 0)
++			gr_fill(0, 0, sw, y0);
++		if (y1 < sh)
++			gr_fill(0, y1, sw, sh - y1);
++		if (x0 > 0)
++			gr_fill(0, y0, x0, y1 - y0);
++		if (x1 < sw)
++			gr_fill(x1, y0, sw - x1, y1 - y0);
++	} else {
++		gr_fill(0, 0, sw, sh);
++	}
++#ifdef TW_GUI_PROFILE
++	gui_prof_add_object("PageBackground", gui_prof_now_us() - prof_start);
++#endif
+ 
+ 	// Render remaining objects
+ 	std::vector<RenderObject*>::iterator iter;
+@@ -575,6 +610,13 @@ int Page::Render(void)
+ #endif
+ 		if ((*iter)->Render())
+ 			LOGERR("A render request has failed.\n");
++#ifdef TW_GUI_PROFILE
++		// objects hidden by their condition render nothing, don't count them
++		RenderObject* obj = *iter;
++		GUIObject* gobj = dynamic_cast<GUIObject*>(obj);
++		if (!gobj || gobj->isConditionTrue())
++			gui_prof_add_object(typeid(*obj).name(), gui_prof_now_us() - prof_start);
++#endif
+ 	}
+ 	return 0;
+ }
+diff --git a/gui/partitionlist.cpp b/gui/partitionlist.cpp
+index 9a67f2ca..3e72e28b 100644
+--- a/gui/partitionlist.cpp
++++ b/gui/partitionlist.cpp
+@@ -155,8 +155,9 @@ int GUIPartitionList::Update(void)
+ 
+ 	if (mUpdate) {
+ 		mUpdate = 0;
+-		if (Render() == 0)
+-			return 2;
++		// a return value of 2 makes the main loop render the whole page,
++		// including this list, so rendering it here as well was wasted
++		return 2;
+ 	}
+ 
+ 	return 0;
+diff --git a/gui/scrolllist.cpp b/gui/scrolllist.cpp
+index 2b069413..0fbe2b41 100755
+--- a/gui/scrolllist.cpp
++++ b/gui/scrolllist.cpp
+@@ -224,6 +224,18 @@ void GUIScrollList::SetVisibleListLocation(size_t list_index)
+ 	mUpdate = 1;
+ }
+ 
++bool GUIScrollList::GetOpaqueRect(int& x, int& y, int& w, int& h)
++{
++	// Render() starts with this fill
++	if (!isConditionTrue() || mBackgroundColor.alpha != 255)
++		return false;
++	x = mRenderX;
++	y = mRenderY + mHeaderH;
++	w = mRenderW;
++	h = mRenderH - mHeaderH;
++	return true;
++}
++
+ int GUIScrollList::Render(void)
+ {
+ 	if (!isConditionTrue())
+diff --git a/gui/terminal.cpp b/gui/terminal.cpp
+index 7feb3bfb..ed10d410 100755
+--- a/gui/terminal.cpp
++++ b/gui/terminal.cpp
+@@ -832,8 +832,9 @@ int GUITerminal::Update(void)
+ 
+ 	if (mUpdate) {
+ 		mUpdate = 0;
+-		if (Render() == 0)
+-			return 2;
++		// a return value of 2 makes the main loop render the whole page,
++		// including this list, so rendering it here as well was wasted
++		return 2;
+ 	}
+ 	return 0;
+ }
+diff --git a/gui/textbox.cpp b/gui/textbox.cpp
+index bb47199c..7331cce4 100644
+--- a/gui/textbox.cpp
++++ b/gui/textbox.cpp
+@@ -71,8 +71,9 @@ int GUITextBox::Update(void)
+ 
+ 	if (mUpdate) {
+ 		mUpdate = 0;
+-		if (Render() == 0)
+-			return 2;
++		// a return value of 2 makes the main loop render the whole page,
++		// including this list, so rendering it here as well was wasted
++		return 2;
+ 	}
+ 	return 0;
+ }
+diff --git a/minuitwrp/graphics.cpp b/minuitwrp/graphics.cpp
+index e7922310..3e86c059 100644
+--- a/minuitwrp/graphics.cpp
++++ b/minuitwrp/graphics.cpp
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include <stdbool.h>
++#include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+@@ -72,6 +73,126 @@ static int gr_is_curr_clr_opaque = 0;
+ 
+ unsigned int gr_rotation = 0;
+ 
++// Fast paths for blended fills, image blits and text on 32 bpp color
++// buffers without rotation. pixelflinger pushes every one of these pixels
++// through generated (ARM translated to ARM64) code; the loops below use the
++// same arithmetic as codeflinger/blending.cpp for GGL_SRC_ALPHA /
++// GGL_ONE_MINUS_SRC_ALPHA without dithering:
++//     c = (s * f + d * (256 - f)) >> 8, f = a + (a >> 7)
++// so the result is bit identical, but fully transparent source pixels are
++// skipped and fully opaque ones are stored directly.
++static uint32_t gr_current_packed = 0; // current color in color buffer order
++static bool gr_clip_enabled = false;
++static int gr_clip_l, gr_clip_t, gr_clip_r, gr_clip_b;
++
++static bool gr_fast_path_usable() {
++    return gr_rotation == 0 && gr_draw->pixel_bytes == 4 &&
++           (gr_mem_surface.format == GGL_PIXEL_FORMAT_RGBA_8888 ||
++            gr_mem_surface.format == GGL_PIXEL_FORMAT_BGRA_8888);
++}
++
++// Clip a rectangle to the color buffer and the scissor like pixelflinger
++// does. Returns false if nothing is left.
++static bool gr_fast_clip(int* l, int* t, int* r, int* b) {
++    int cl = 0, ct = 0, cr = gr_mem_surface.width, cb = gr_mem_surface.height;
++    if (gr_clip_enabled) {
++        cl = std::max(cl, gr_clip_l);
++        ct = std::max(ct, gr_clip_t);
++        cr = std::min(cr, gr_clip_r);
++        cb = std::min(cb, gr_clip_b);
++    }
++    *l = std::max(*l, cl);
++    *t = std::max(*t, ct);
++    *r = std::min(*r, cr);
++    *b = std::min(*b, cb);
++    return *l < *r && *t < *b;
++}
++
++static inline uint32_t gr_blend_pixel(uint32_t s, uint32_t d, uint32_t f) {
++    // two 8 bit channels per 32 bit multiply, the 16 bit lanes can't overflow
++    uint32_t nf = 256 - f;
++    uint32_t rb = ((s & 0x00ff00ff) * f + (d & 0x00ff00ff) * nf) >> 8;
++    uint32_t ag = ((s >> 8) & 0x00ff00ff) * f + ((d >> 8) & 0x00ff00ff) * nf;
++    return (rb & 0x00ff00ff) | (ag & 0xff00ff00);
++}
++
++// blend the current (translucent) color over a rectangle
++static void gr_fast_fill_blend(int l, int t, int r, int b) {
++    uint32_t a = gr_current_packed >> 24;
++    uint32_t f = a + (a >> 7);
++    uint32_t nf = 256 - f;
++    uint32_t srb = (gr_current_packed & 0x00ff00ff) * f;
++    uint32_t sag = ((gr_current_packed >> 8) & 0x00ff00ff) * f;
++    for (int y = t; y < b; y++) {
++        uint32_t* dst = (uint32_t*)gr_mem_surface.data + y * gr_mem_surface.stride;
++        for (int x = l; x < r; x++) {
++            uint32_t d = dst[x];
++            uint32_t rb = (srb + (d & 0x00ff00ff) * nf) >> 8;
++            uint32_t ag = sag + ((d >> 8) & 0x00ff00ff) * nf;
++            dst[x] = (rb & 0x00ff00ff) | (ag & 0xff00ff00);
++        }
++    }
++}
++
++// Blit (with GGL_REPLACE and blending enabled) the texture so that texel
++// (sx, sy) lands on pixel (l, t). Handles A8 textures (text, drawn in the
++// current color) and textures in the color buffer format. Returns false if
++// the caller has to fall back to pixelflinger.
++bool gr_fast_blit(const GGLSurface* tex, int sx, int sy, int l, int t, int r, int b) {
++    if (!gr_fast_path_usable())
++        return false;
++    bool alpha_only = tex->format == GGL_PIXEL_FORMAT_A_8;
++    if (!alpha_only && tex->format != gr_mem_surface.format)
++        return false;
++    // pixelflinger would wrap the texture coordinates, leave that to it
++    if (sx < 0 || sy < 0 || sx + (r - l) > (int)tex->width || sy + (b - t) > (int)tex->height)
++        return false;
++
++    int l0 = l, t0 = t;
++    if (!gr_fast_clip(&l, &t, &r, &b))
++        return true;
++    sx += l - l0;
++    sy += t - t0;
++    int w = r - l;
++
++    for (int y = t; y < b; y++) {
++        uint32_t* dst = (uint32_t*)gr_mem_surface.data + y * gr_mem_surface.stride + l;
++        if (alpha_only) {
++            const uint8_t* src = (const uint8_t*)tex->data + (sy + y - t) * tex->stride + sx;
++            uint32_t color = gr_current_packed & 0x00ffffff;
++            int x = 0;
++            while (x < w) {
++                // most of a text surface is empty, skip 8 pixels at a time
++                if (x + 8 <= w) {
++                    uint64_t v;
++                    memcpy(&v, src + x, sizeof(v));
++                    if (v == 0) {
++                        x += 8;
++                        continue;
++                    }
++                }
++                uint32_t a = src[x];
++                if (a == 255)
++                    dst[x] = color | 0xff000000;
++                else if (a)
++                    dst[x] = gr_blend_pixel(color | (a << 24), dst[x], a + (a >> 7));
++                x++;
++            }
++        } else {
++            const uint32_t* src = (const uint32_t*)tex->data + (sy + y - t) * tex->stride + sx;
++            for (int x = 0; x < w; x++) {
++                uint32_t s = src[x];
++                uint32_t a = s >> 24;
++                if (a == 255)
++                    dst[x] = s;
++                else if (a)
++                    dst[x] = gr_blend_pixel(s, dst[x], a + (a >> 7));
++            }
++        }
++    }
++    return true;
++}
++
+ int gr_textEx_scaleW(int x, int y, const char *s, void* pFont, int max_width, int placement, int scale)
+ {
+     GGLContext *gl = gr_context;
+@@ -141,6 +262,13 @@ void gr_clip(int x, int y, int w, int h)
+             break;
+     }
+     gl->enable(gl, GGL_SCISSOR_TEST);
++
++    // only used by the fast paths, i.e. without rotation
++    gr_clip_enabled = true;
++    gr_clip_l = x;
++    gr_clip_t = y;
++    gr_clip_r = x + w;
++    gr_clip_b = y + h;
+ }
+ 
+ void gr_noclip()
+@@ -150,6 +278,7 @@ void gr_noclip()
+                 gr_draw->width - 2 * overscan_offset_x,
+                 gr_draw->height - 2 * overscan_offset_y);
+     gl->disable(gl, GGL_SCISSOR_TEST);
++    gr_clip_enabled = false;
+ }
+ 
+ void gr_line(int x0, int y0, int x1, int y1, int width)
+@@ -225,6 +354,16 @@ void gr_color(unsigned char r, unsigned char g, unsigned char b, unsigned char a
+     gl->color4xv(gl, color);
+ 
+     gr_is_curr_clr_opaque = (a == 255);
++
++    // the 8 bit values pixelflinger derives from the color (see
++    // gglFixedToIteratedColor), packed in color buffer order
++    uint32_t c8[4];
++    for (int i = 0; i < 4; i++)
++        c8[i] = ((((uint32_t)color[i] << 8) - color[i]) >> 16) & 0xff;
++    if (gr_mem_surface.format == GGL_PIXEL_FORMAT_BGRA_8888)
++        gr_current_packed = c8[2] | (c8[1] << 8) | (c8[0] << 16) | (c8[3] << 24);
++    else
++        gr_current_packed = c8[0] | (c8[1] << 8) | (c8[2] << 16) | (c8[3] << 24);
+ }
+ 
+ void gr_clear()
+@@ -268,6 +407,14 @@ void gr_fill(int x, int y, int w, int h)
+     r_disp = std::max(x0_disp, x1_disp);
+     t_disp = std::min(y0_disp, y1_disp);
+     b_disp = std::max(y0_disp, y1_disp);
++
++    if (!gr_is_curr_clr_opaque && gr_fast_path_usable()) {
++        // a fully transparent fill (e.g. invisible button backgrounds)
++        // leaves every pixel as it is
++        if ((gr_current_packed >> 24) && gr_fast_clip(&l_disp, &t_disp, &r_disp, &b_disp))
++            gr_fast_fill_blend(l_disp, t_disp, r_disp, b_disp);
++        return;
++    }
+     gl->recti(gl, l_disp, t_disp, r_disp, b_disp);
+ 
+     if(gr_is_curr_clr_opaque)
+@@ -301,6 +448,10 @@ void gr_blit(gr_surface source, int sx, int sy, int w, int h, int dx, int dy)
+     t_disp = std::min(dy0_disp, dy1_disp);
+     b_disp = std::max(dy0_disp, dy1_disp);
+ 
++    if (surface->format != GGL_PIXEL_FORMAT_RGBX_8888 &&
++            gr_fast_blit(surface, sx, sy, l_disp, t_disp, r_disp, b_disp))
++        return;
++
+     GGLSurface surface_rotated;
+     if (gr_rotation != 0) {
+         // Do not perform relatively expensive operation if not needed
+diff --git a/minuitwrp/graphics_drm.cpp b/minuitwrp/graphics_drm.cpp
+index 668e68fb..6b74b45d 100644
+--- a/minuitwrp/graphics_drm.cpp
++++ b/minuitwrp/graphics_drm.cpp
+@@ -983,9 +983,98 @@ static GRSurface* drm_init(minui_backend* backend __unused) {
+   return draw_buf;
+ }
+ 
+-static GRSurface* drm_flip(minui_backend* backend __unused) {
+-    memcpy(drm_surfaces[current_buffer]->base.data,
+-            draw_buf->data, draw_buf->height * draw_buf->row_bytes);
++#ifdef TW_GUI_PROFILE
++static long long prof_now_us() {
++    timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (long long)t.tv_sec * 1000000LL + t.tv_nsec / 1000;
++}
++
++static void prof_add(long long us, long long* total, long long* max) {
++    *total += us;
++    if (us > *max)
++        *max = us;
++}
++#endif
++
++// Hash of every row each dumb buffer holds (0 = unknown), so that only rows
++// that changed since that buffer was last filled get copied. The dumb buffers
++// are write-combined and the copy competes with the GUI for memory bandwidth;
++// reading the cached draw buffer to hash it is cheaper than writing it all.
++static uint64_t *row_hashes[2];
++
++static inline uint64_t rotl64(uint64_t v, int r) {
++    return (v << r) | (v >> (64 - r));
++}
++
++static uint64_t drm_row_hash(const unsigned char *row, int len) {
++    const uint64_t k = 0x9e3779b97f4a7c15ULL;
++    uint64_t h[4] = { 1, 2, 3, 4 };
++    int i = 0;
++    for (; i + 32 <= len; i += 32) {
++        uint64_t w[4];
++        memcpy(w, row + i, sizeof(w));
++        for (int l = 0; l < 4; l++)
++            h[l] = rotl64((h[l] ^ w[l]) * k, 29);
++    }
++    for (; i < len; i++)
++        h[0] = rotl64((h[0] ^ row[i]) * k, 29);
++    uint64_t r = h[0] ^ rotl64(h[1], 16) ^ rotl64(h[2], 32) ^ rotl64(h[3], 48);
++    r ^= r >> 33;
++    r *= 0xff51afd7ed558ccdULL;
++    r ^= r >> 33;
++    return r ? r : 1;
++}
++
++// copy the rows of src that differ from what the dumb buffer holds
++static void drm_copy_frame(int buffer, GRSurface *src) {
++    unsigned char *dst = drm_surfaces[buffer]->base.data;
++    int rb = src->row_bytes;
++    uint64_t *hashes = row_hashes[buffer];
++    if (!hashes) {
++        memcpy(dst, src->data, src->height * rb);
++        return;
++    }
++    int run = -1; // first row of the pending run of changed rows
++    int copied = 0;
++    for (int y = 0; y <= src->height; y++) {
++        bool changed = false;
++        if (y < src->height) {
++            uint64_t h = drm_row_hash(src->data + y * rb, rb);
++            changed = h != hashes[y];
++            hashes[y] = h;
++        }
++        if (changed && run < 0) {
++            run = y;
++        } else if (!changed && run >= 0) {
++            memcpy(dst + run * rb, src->data + run * rb, (y - run) * rb);
++            copied += y - run;
++            run = -1;
++        }
++    }
++#ifdef TW_GUI_PROFILE
++    gr_flip_stats.rows_copied += copied;
++    gr_flip_stats.rows_total += src->height;
++#else
++    (void)copied;
++#endif
++}
++
++// copy a finished frame into the dumb buffer that is not on screen and queue
++// the flip to it
++static void drm_present(GRSurface *src) {
++#ifdef TW_GUI_PROFILE
++    long long tw = prof_now_us();
++#endif
++    // the buffer we copy into is on screen until the queued flip completes
++    drm_wait_flip();
++#ifdef TW_GUI_PROFILE
++    long long t0 = prof_now_us();
++#endif
++    drm_copy_frame(current_buffer, src);
++#ifdef TW_GUI_PROFILE
++    long long t1 = prof_now_us();
++#endif
+     update_plane_fb();
+ #ifdef TW_GUI_PROFILE
+     long long t2 = prof_now_us();
+diff --git a/minuitwrp/truetype.cpp b/minuitwrp/truetype.cpp
+index d224fbb1..99d93777 100644
+--- a/minuitwrp/truetype.cpp
++++ b/minuitwrp/truetype.cpp
+@@ -29,6 +29,7 @@
+ #include "minuitwrp/truetype.hpp"
+ 
+ extern unsigned int gr_rotation;
++bool gr_fast_blit(const GGLSurface* tex, int sx, int sy, int l, int t, int r, int b);
+ 
+ static FontData font_data = {
+ 	.ft_library = NULL,
+@@ -613,6 +614,11 @@ int twrpTruetype::gr_ttf_textExWH(void *context, int x, int y,
+ 	t_disp = std::min(y0_disp, y1_disp);
+ 	b_disp = std::max(y0_disp, y1_disp);
+ 
++	if (gr_rotation == 0 && gr_fast_blit(&e->surface, 0, 0, l_disp, t_disp, r_disp, b_disp)) {
++		pthread_mutex_unlock(&font->mutex);
++		return res;
++	}
++
+ 	if (gr_rotation != 0) {
+ 		gl->bindTexture(gl, &string_surface_rotated);
+ 	} else {

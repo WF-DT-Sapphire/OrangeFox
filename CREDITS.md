@@ -38,7 +38,13 @@ Este proyecto existe gracias a:
   `orangefox_device_xiaomi_tapas`.
 - **Lunaris 3.14** — ROM stock tomada como referencia para el firmware táctil de
   sapphire y los metadatos de módulos de `vendor_boot`/`vendor_dlkm`.
-- **Allenbv** y la **comunidad sapphire** — pruebas, reportes y apoyo.
+- **Allenbv ([Filarh/ofox-sapphire-perf](https://github.com/Filarh/ofox-sapphire-perf))**
+  — serie de patches de rendimiento e integridad para `bootable/recovery`,
+  `vendor/recovery`, `external/zlib` y `recovery.fstab` (backups paralelos ~4×
+  más rápidos, verificación antes del restore, preservación de fs-verity, GUI
+  120 fps, captura de pantalla y arranque más rápido), incluidos en `patches/`
+  con su autoría y licencia GPL-3.0-or-later; también pruebas y apoyo a la
+  comunidad sapphire.
 
 ## Créditos mostrados dentro del recovery
 
@@ -54,6 +60,8 @@ incluye además `CREDITS.txt` en su raíz y el mantenedor del build aparece como
   OrangeFox.
 - OrangeFox / TWRP: sus licencias originales (GPL y Apache-2.0 según el
   componente).
+- Patches de `Filarh/ofox-sapphire-perf`: **GPL-3.0-or-later** (autoría de
+  Allenbv, distribuidos en `patches/`).
 - FirstKernel: **GPL-2.0**. Si redistribuyes un ZIP de FirstKernel parcheado con
   `tools/patch_firstkernel_ak3.py`, enlaza la fuente correspondiente del kernel.
 - Los blobs propietarios de Xiaomi y de terceros conservan sus licencias
@@ -74,9 +82,15 @@ Unofficial community build for the Xiaomi Redmi Note 13 4G (`sapphire` /
   manifest generation, packaging and documentation.
 - **Angel (`Angelpro09xd`)** — FirstKernel-4-Sapphire 6.18 kernel, AnyKernel3
   ZIP and technical help.
+- **Allenbv ([Filarh/ofox-sapphire-perf](https://github.com/Filarh/ofox-sapphire-perf))**
+  — performance and integrity patch series for `bootable/recovery`,
+  `vendor/recovery`, `external/zlib` and `recovery.fstab` (parallel backups ~4×
+  faster, pre-wipe archive verification, fs-verity preservation, 120 fps GUI,
+  screenshots and faster boot), included in `patches/` with his authorship and
+  GPL-3.0-or-later license.
 - **OrangeFox Recovery Project**, **TeamWin Recovery Project (TWRP)**, the
-  OrangeFox `topaz` base tree, **chickendrop89** (`tapas` base tree), **Lunaris 3.14**,
-  **Allenbv** and the **sapphire community** — base work, reference data, testing
+  OrangeFox `topaz` base tree, **chickendrop89** (`tapas` base tree), **Lunaris 3.14**
+  and the **sapphire community** — base work, reference data, testing
   and support.
 
 Device tree, scripts and docs are distributed under **GPL-3.0-or-later**.

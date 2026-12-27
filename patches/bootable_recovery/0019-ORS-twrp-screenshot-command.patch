@@ -1,0 +1,53 @@
+From 2964916679c344883f35f6e0b143790b0ab31bfc Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:46:31 +0000
+Subject: [PATCH 19/19] ORS: "twrp screenshot" command
+
+"twrp screenshot" (adb shell twrp screenshot) saves a screenshot like
+Power+Vol- and prints the path, e.g.
+"Screenshot was saved to /sdcard/Fox/screenshots/Screenshot_....png".
+
+The GUI thread owns the draw buffers, so the command is handled in
+ors_command_read() on the GUI thread like dumpstrings, not as a threaded
+action. It is also accepted while an operation started from the GUI
+(backup, restore) is running, so progress screens can be captured. While
+another "twrp" command is still running, the command waits for it, as
+every other command does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gui/gui.cpp       | 8 +++++++-
+ orscmd/orscmd.cpp | 1 +
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/gui/gui.cpp b/gui/gui.cpp
+index 79be11d3..d8fda372 100644
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -750,7 +750,13 @@ static void ors_command_read()
+ 			unlink(ORS_OUTPUT_FILE);
+ 			return;
+ 		}
+-		if (DataManager::GetIntValue("tw_busy") != 0) {
++		if (strcmp(command, "screenshot") == 0) {
++			// "twrp screenshot": the GUI thread owns the draw buffers, so this
++			// cannot run as a threaded action; allowed while an operation runs
++			gui_set_FILE(orsout);
++			GUIAction::screenshotImpl("");
++			ors_command_done();
++		} else if (DataManager::GetIntValue("tw_busy") != 0) {
+ 			fputs("Failed, operation in progress\n", orsout);
+ 			LOGINFO("Command cannot be performed, operation in progress.\n");
+ 			// like ors_command_done(): without a fresh fifo every later
+diff --git a/orscmd/orscmd.cpp b/orscmd/orscmd.cpp
+index 7d62b553..5eab00ae 100644
+--- a/orscmd/orscmd.cpp
++++ b/orscmd/orscmd.cpp
+@@ -57,6 +57,7 @@ void print_usage(void) {
+ 	printf("  mount <path>\n");
+ 	printf("  unmount <path>\n");
+ 	printf("  listmounts\n");
++	printf("  screenshot\n");
+ 	printf("  print <value>\n");
+ 	printf("  mkdir <directory>\n");
+ 	printf("  reboot [recovery|poweroff|bootloader|download|fastboot|edl]\n");

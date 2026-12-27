@@ -1,0 +1,132 @@
+From 01245b6fe85d88d7af1f21c8f2f2b7787fc8656f Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:46:31 +0000
+Subject: [PATCH 18/19] gui: check key/touch holds on time; screenshot the last
+ finished frame
+
+Power+Vol- did not save a screenshot. The combo is detected as a key
+hold (>= 200 ms) by processHoldAndRepeat(), which only runs when the
+input wait returns without an event. Once nothing has been redrawn for
+15 frames, runPages() waits up to 1 s for input, so a hold was only
+noticed when that wait expired, up to a second after the press. A short
+press, like the one Android uses, was released before that and nothing
+happened. At 120 fps the 15 idle frames pass in 125 ms, so nearly every
+press on a static screen ran into it. When the hold was noticed late, the
+held time could also exceed the 500 ms limit under which a released key
+is removed from the pressed set, leaving the keys "stuck".
+
+While a key or touch is held, loopTimer() now waits at most one frame,
+so holds and repeats are checked at least once per frame and the 1 s
+idle wait is only used when nothing is pressed.
+
+gr_save_screenshot() read gr_mem_surface, the buffer the GUI draws the
+next frame into. With the two draw buffers of the DRM flip thread that
+buffer holds the frame before the last one. It now reads the last frame
+handed to the flip thread (gr_last_frame), which that thread only reads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gui/gui.cpp                  | 10 ++++++++++
+ minuitwrp/graphics.cpp       |  3 +++
+ minuitwrp/graphics_drm.cpp   |  2 ++
+ minuitwrp/graphics_utils.cpp | 11 ++++++++++-
+ 4 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/gui/gui.cpp b/gui/gui.cpp
+index 98eb32bb..79be11d3 100644
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -256,6 +256,10 @@ public:
+ 
+ 	void handleDrag();
+ 
++	// a touch or key is held down: its hold/repeat timer has to be checked
++	// on time, so the input wait must not use the long idle timeout
++	bool holdPending() const { return touch_status != TS_NONE || key_status != KS_NONE; }
++
+ private:
+ 	// timeouts for touch/key hold and repeat
+ 	int touch_hold_ms;
+@@ -822,6 +826,12 @@ static void loopTimer(int input_timeout_ms)
+ #ifdef TW_GUI_PROFILE
+ 		gprof.loop_iters++;
+ #endif
++		// The idle timeout (1 s once nothing has been redrawn for a few
++		// frames) is only checked against again when it expires, which would
++		// detect a hold only after up to a second - by then a short
++		// Power+Vol- press for a screenshot has already been released.
++		if (input_timeout_us > frame_ns / 1000 && input_handler.holdPending())
++			input_timeout_us = frame_ns / 1000;
+ 		bool got_event = input_handler.processInput(input_timeout_us); // get inputs but don't send drag notices
+ 		timespec curTime;
+ 		clock_gettime(CLOCK_MONOTONIC, &curTime);
+diff --git a/minuitwrp/graphics.cpp b/minuitwrp/graphics.cpp
+index 3e86c059..687565b5 100644
+--- a/minuitwrp/graphics.cpp
++++ b/minuitwrp/graphics.cpp
+@@ -62,6 +62,9 @@ static unsigned char gr_current_b = 255;
+ 
+ GRSurface* gr_draw = NULL;
+ int gr_draw_buffers = 1; // set by backends that rotate draw buffers
++// with several draw buffers: the last frame handed to the backend (the
++// draw buffer gr_draw points to holds an older frame until it is redrawn)
++GRSurface* gr_last_frame = NULL;
+ 
+ #ifdef TW_GUI_PROFILE
+ struct gr_flip_prof gr_flip_stats;
+diff --git a/minuitwrp/graphics_drm.cpp b/minuitwrp/graphics_drm.cpp
+index 6b74b45d..ab8ae439 100644
+--- a/minuitwrp/graphics_drm.cpp
++++ b/minuitwrp/graphics_drm.cpp
+@@ -386,6 +386,7 @@ static pthread_cond_t flip_cond = PTHREAD_COND_INITIALIZER;
+ static GRSurface *flip_job = nullptr; // frame the flip thread has to present
+ 
+ extern int gr_draw_buffers;
++extern GRSurface* gr_last_frame;
+ 
+ // wait until the flip thread is idle
+ static void drm_flip_sync() {
+@@ -1169,6 +1170,7 @@ static GRSurface* drm_flip(minui_backend* backend __unused) {
+ #endif
+     pthread_mutex_lock(&flip_lock);
+     flip_job = draw_bufs[draw_index];
++    gr_last_frame = flip_job; // the flip thread only reads it
+     pthread_cond_broadcast(&flip_cond);
+     pthread_mutex_unlock(&flip_lock);
+ 
+diff --git a/minuitwrp/graphics_utils.cpp b/minuitwrp/graphics_utils.cpp
+index 9860d89f..83cc8e0d 100644
+--- a/minuitwrp/graphics_utils.cpp
++++ b/minuitwrp/graphics_utils.cpp
+@@ -30,6 +30,8 @@ struct fb_var_screeninfo vi;
+ extern GGLSurface gr_mem_surface;
+ extern GRSurface* gr_draw;
+ extern unsigned int gr_rotation;
++extern int gr_draw_buffers;
++extern GRSurface* gr_last_frame;
+ 
+ int gr_save_screenshot(const char *dest)
+ {
+@@ -43,6 +45,13 @@ int gr_save_screenshot(const char *dest)
+     png_structp png_ptr = NULL;
+     png_infop info_ptr = NULL;
+ 
++    // with two draw buffers the one being drawn into holds the frame before
++    // the last one: save the frame that was handed to the display last
++    GGLSurface src;
++    src = gr_mem_surface;
++    if (gr_draw_buffers > 1 && gr_last_frame)
++        src.data = (GGLubyte*)gr_last_frame->data;
++
+     fp = fopen(dest, "wb");
+     if(!fp)
+         goto exit;
+@@ -71,7 +80,7 @@ int gr_save_screenshot(const char *dest)
+     if(gr_mem_surface.format == GGL_PIXEL_FORMAT_RGBX_8888)
+         gl->disable(gl, GGL_BLEND);
+ 
+-    gl->bindTexture(gl, &gr_mem_surface);
++    gl->bindTexture(gl, &src);
+     gl->texEnvi(gl, GGL_TEXTURE_ENV, GGL_TEXTURE_ENV_MODE, GGL_REPLACE);
+     gl->texGeni(gl, GGL_S, GGL_TEXTURE_GEN_MODE, GGL_ONE_TO_ONE);
+     gl->texGeni(gl, GGL_T, GGL_TEXTURE_GEN_MODE, GGL_ONE_TO_ONE);

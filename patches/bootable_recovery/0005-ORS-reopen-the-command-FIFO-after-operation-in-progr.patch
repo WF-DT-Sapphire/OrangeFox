@@ -1,0 +1,32 @@
+From e76d43eae440682be7af7715c723916b4ac92b6d Mon Sep 17 00:00:00 2001
+From: Allenbv <24506941+Filarh@users.noreply.github.com>
+Date: Thu, 8 Oct 2026 17:45:59 +0000
+Subject: [PATCH 05/19] ORS: reopen the command FIFO after "operation in
+ progress"
+
+When a 'twrp' command arrived while another operation was running,
+ors_command_read() answered "operation in progress" and closed the
+output FIFO without reopening it the way ors_command_done() does, so
+every later 'twrp' command hung until the recovery was restarted.
+Recreate it in that path too.
+---
+ gui/gui.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/gui/gui.cpp b/gui/gui.cpp
+index e03fe91f..cf94607d 100644
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -635,7 +635,12 @@ static void ors_command_read()
+ 		if (DataManager::GetIntValue("tw_busy") != 0) {
+ 			fputs("Failed, operation in progress\n", orsout);
+ 			LOGINFO("Command cannot be performed, operation in progress.\n");
++			// like ors_command_done(): without a fresh fifo every later
++			// command is ignored until recovery restarts
+ 			fclose(orsout);
++			orsout = NULL;
++			close(ors_read_fd);
++			setup_ors_command();
+ 		} else {
+ 			if (strlen(command) == 11 && strncmp(command, "dumpstrings", 11) == 0) {
+ 				gui_set_FILE(orsout);
