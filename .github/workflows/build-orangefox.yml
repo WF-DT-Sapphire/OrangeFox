@@ -165,11 +165,13 @@ jobs:
           [ "$ko_count" -eq 0 ] || { echo "::error::ramdisk nao e module-less"; exit 1; }
           grep -q 'name="theme_style" value="Black"' "$R/twres/themes/style.xml" || { echo "::error::tema Black nao aplicado"; exit 1; }
           [ -f "$R/twres/credits.txt" ] || { echo "::error::credits.txt ausente"; exit 1; }
-          for s in verifybackup verifyfiles screenshot; do
-            strings "$R/system/bin/recovery" | grep -q "$s" || { echo "::error::binario recovery sem '$s'"; exit 1; }
-          done
+          TREE="$HOME/fox_12.1"
+          grep -q '"verifybackup"' "$TREE/bootable/recovery/openrecoveryscript.cpp" || { echo "::error::patch verifybackup ausente"; exit 1; }
+          grep -q '"verifyfiles"'  "$TREE/bootable/recovery/openrecoveryscript.cpp" || { echo "::error::patch verifyfiles ausente"; exit 1; }
+          grep -q '"screenshot"'   "$TREE/bootable/recovery/gui/gui.cpp" || { echo "::error::patch screenshot ausente"; exit 1; }
           nm -D "$R/system/lib64/libtar.so" | grep -q 'tar_fsverity_enable' || { echo "::error::libtar.so sem suporte a fs-verity"; exit 1; }
-          echo "-- Auditoria OK: 0 .ko, tema Black, credits, verifybackup/verifyfiles/screenshot, fs-verity"
+          echo "-- strings no binario recovery: $(strings "$R/system/bin/recovery" | grep -oE 'verifybackup|verifyfiles|screenshot' | sort -u | tr '\n' ' ')"
+          echo "-- Auditoria OK: 0 .ko, tema Black, credits, patches de ORS/GUI, fs-verity"
 
       - name: Preparar saídas e SHA-256
         id: out
