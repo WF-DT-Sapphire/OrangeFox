@@ -109,7 +109,7 @@
 		<image name="folder_icon_small" filename="SVG/Icons/folder.svg"  retainaspect="1" scale="3.25" tint="#FFFFFF"/>
 
 		<image name="up_icon" filename="SVG/Icons/arrow_up.svg" retainaspect="1" scale="3.25" tint="#FFFFFF"/>
-		<image name="up_icon_small" filename="SVG/Icons/arrow_up.svg"  retainaspect="1" scale="3.25" tint="#FFFFFFF"/>
+		<image name="up_icon_small" filename="SVG/Icons/arrow_up.svg"  retainaspect="1" scale="3.25" tint="#FFFFFF"/>
 
 		<image name="module_icon_small" filename="SVG/Icons/cube.svg" retainaspect="1" scale="3.25" tint="#FFFFFF"/>
 		<image name="module_icon" filename="SVG/Icons/cube.svg"  retainaspect="1" scale="3.25" tint="#FFFFFF"/>
@@ -117,7 +117,6 @@
 		<image name="file_icon_small" filename="SVG/Icons/file.svg"  retainaspect="1" scale="3.25" tint="#1FC2E1"/>
 		<image name="file_icon" filename="SVG/Icons/file.svg"  retainaspect="1" scale="3.25" tint="#1FC2E1"/>
 
-		<!-- Bkp_icon -->
 		<image name="bkp_icon_small" filename="SVG/Icons/cloud.svg"  retainaspect="1" scale="3.25" tint="#31A952"/>
 		<image name="bkp_icon" filename="SVG/Icons/cloud.svg"  retainaspect="1" scale="3.25" tint="#31A952"/>
 
@@ -127,15 +126,14 @@
 		<image name="img_icon_small" filename="SVG/Icons/floppy.svg"  retainaspect="1" scale="3.25" tint="#1A73E8"/>
 		<image name="img_icon" filename="SVG/Icons/floppy.svg"  retainaspect="1" scale="3.25" tint="#1A73E8"/>
 
-		<!-- txt_icon -->
-		<image name="txt_icon_small" filename="SVG/Icons/text.svg"  retainaspect="1" scale="3.25" tint="#FC2E1"/>
-		<image name="txt_icon" filename="SVG/Icons/text.svg"  retainaspect="1" scale="3.25" tint="#FFFFFF"/>
+		<image name="txt_icon_small" filename="SVG/Icons/text.svg"  retainaspect="1" scale="3.25" tint="#1FC2E1"/>
+		<image name="txt_icon" filename="SVG/Icons/text.svg"  retainaspect="1" scale="3.25" tint="#1FC2E1"/>
 
 		<image name="png_icon_small" filename="SVG/Icons/photo.svg"  retainaspect="1" scale="3.25" tint="#EC4435"/>
 		<image name="png_icon" filename="SVG/Icons/photo.svg"  retainaspect="1" scale="3.25" tint="#EC4435"/>
 
-		<image name="black_icon_small" filename="SVG/Icons/chip.svg"  retainaspect="1" scale="3.25" tint="#A142F4"/>
-		<image name="black_icon" filename="SVG/Icons/chip.svg"  retainaspect="1" scale="3.25" tint="#A142F4"/>
+		<image name="block_icon_small" filename="SVG/Icons/chip.svg"  retainaspect="1" scale="3.25" tint="#A142F4"/>
+		<image name="block_icon" filename="SVG/Icons/chip.svg"  retainaspect="1" scale="3.25" tint="#A142F4"/>
 
 		<image name="link_icon_small" filename="SVG/Icons/link.svg" retainaspect="1" scale="3.25" tint="#FBBC34"/>
 		<image name="link_icon" filename="SVG/Icons/link.svg" retainaspect="1" scale="3.25" tint="#FBBC34"/>
@@ -233,8 +231,8 @@
 		<image name="statusbar" filename="SVG/Icons/statusbar.svg" retainaspect="1" tint="#FFFFFF" scale="1.00"/>
 		<image name="lockscreen" filename="SVG/Icons/lockscreen.svg" retainaspect="1" tint="#FFFFFF" scale="1.00"/>
 		<image name="boot_splash" filename="SVG/Icons/boot_splash.svg" retainaspect="1" tint="#FFFFFF" scale="1.00"/>
-		<image name="reboot_fastboot" filename="SVG/Icons/reboot_fastboot.svg" retainaspect="1" tint="#FFFFFF" scale="1.30"/>
-		<image name="reboot_bootloader" filename="SVG/Icons/reboot_bootloader.svg" retainaspect="1" tint="#FFFFFF" scale="1.30"/>
+		<image name="reboot_fastboot" filename="SVG/Icons/reboot_fastboot.svg" retainaspect="1" scale="1.30" tint="#FFFFFF"/>
+		<image name="reboot_bootloader" filename="SVG/Icons/reboot_bootloader.svg" retainaspect="1" scale="1.30" tint="#FFFFFF"/>
 
 		<!-- Info -->
 		<image name="icon_info" filename="SVG/Info/icon_info.svg" retainaspect="1" tint="#FFFFFF"/>
