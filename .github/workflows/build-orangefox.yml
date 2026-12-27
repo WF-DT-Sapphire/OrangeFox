@@ -1,0 +1,155 @@
+name: Build OrangeFox R12.0 (sapphire) — Free Runner
+
+# Roda no runner padrão do GitHub (GRATUITO em repositório público):
+# 4 vCPU / 16 GB RAM / 14 GB livres + limpeza de ~30-40 GB.
+# Limite máximo do GitHub Actions: 6 h por job.
+on:
+  workflow_dispatch:
+    inputs:
+      build_jobs:
+        description: 'Paralelismo do mka'
+        type: choice
+        options: ['4', '3', '2']
+        default: '4'
+      publish_release:
+        description: 'Publicar também como Release do GitHub'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ofox-sapphire-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Limpar pacotes pré-instalados do runner (libera ~30-40 GB)
+        uses: rokibhasansagar/slimhub_actions@main
+        with:
+          retain: 'nodejs_npm'
+        continue-on-error: true
+
+      - name: Limpeza extra de disco
+        run: |
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/* /usr/local/share/boost /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af 2>/dev/null || true
+          df -h /
+
+      - name: Swap em zram (não consome disco)
+        run: |
+          if swapon --show | grep -q zram; then
+            echo "zram já está ativo"
+          elif sudo modprobe zram num_devices=1; then
+            echo lz4 | sudo tee /sys/block/zram0/comp_algorithm >/dev/null
+            echo 16G | sudo tee /sys/block/zram0/disksize >/dev/null
+            sudo mkswap /sys/block/zram0 >/dev/null
+            sudo swapon /sys/block/zram0
+          else
+            sudo fallocate -l 12G /swapfile
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile >/dev/null
+            sudo swapon /swapfile
+          fi
+          free -h
+
+      - name: Dependências de build + Python 2.7 + OpenJDK 11 + repo
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          git clone --depth=1 https://gitlab.com/OrangeFox/misc/scripts.git /tmp/fox-scripts
+          sudo bash /tmp/fox-scripts/setup/android_build_env.sh
+          sudo apt-get install -y python2 openjdk-11-jdk ccache aria2 rsync cpio
+          # fox_12.1 exige Python 2.7 como 'python' (o script acima aponta para python3)
+          sudo ln -sf /usr/bin/python2 /usr/local/bin/python
+          python --version
+          java -version
+          repo --version || true
+
+      - name: Cache do ccache (opcional, acelera builds seguintes)
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-fox12.1-sapphire-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-fox12.1-sapphire-${{ runner.os }}-
+
+      - name: Baixar Magisk v30.7 (exigido por vendorsetup.sh)
+        run: |
+          mkdir -p "$HOME/Magisk"
+          curl -fsSL -o "$HOME/Magisk/Magisk-v30.7.zip" \
+            https://github.com/topjohnwu/Magisk/releases/download/v30.7/Magisk-v30.7.apk
+          ls -lh "$HOME/Magisk/Magisk-v30.7.zip"
+
+      - name: Sincronizar fontes OrangeFox fox_12.1
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git clone --depth=1 https://gitlab.com/OrangeFox/sync.git /tmp/fox-sync
+          cd /tmp/fox-sync
+          ./orangefox_sync.sh --branch 12.1 --path "$HOME/fox_12.1"
+          df -h /
+
+      - name: Clonar device tree sapphire
+        run: |
+          mkdir -p "$HOME/fox_12.1/device/xiaomi"
+          git clone --depth=1 -b sapphire \
+            https://github.com/${{ github.repository }}.git \
+            "$HOME/fox_12.1/device/xiaomi/sapphire"
+
+      - name: Compilar recovery
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-11-openjdk-amd64
+          USE_CCACHE: '1'
+          CCACHE_EXEC: /usr/bin/ccache
+        run: |
+          cd "$HOME/fox_12.1"
+          ccache -M 3G
+          # Workaround conhecido do Soong em runners GitHub (sem unshare)
+          sed -i 's/return sandboxConfig.working/return false/g' build/soong/ui/build/sandbox_linux.go || true
+          source build/envsetup.sh
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1
+          export LC_ALL=C
+          lunch twrp_sapphire-eng
+          mka -j${{ inputs.build_jobs }} adbd recoveryimage
+          ccache -s
+          df -h /
+
+      - name: Preparar saídas e SHA-256
+        id: out
+        run: |
+          O="$HOME/fox_12.1/out/target/product/sapphire"
+          ls -lh "$O"
+          test -f "$O/recovery.img"
+          test -f "$O/OrangeFox-R12.0-Unofficial-sapphire.zip"
+          cp "$O/recovery.img" "$GITHUB_WORKSPACE/recovery-sapphire.img"
+          cp "$O/OrangeFox-R12.0-Unofficial-sapphire.zip" "$GITHUB_WORKSPACE/OrangeFox-R12.0-Unofficial-sapphire.zip"
+          (cd "$GITHUB_WORKSPACE" && sha256sum recovery-sapphire.img OrangeFox-R12.0-Unofficial-sapphire.zip > SHA256SUMS.txt)
+          cat "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+
+      - name: Publicar artefatos
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-R12.0-sapphire
+          path: |
+            recovery-sapphire.img
+            OrangeFox-R12.0-Unofficial-sapphire.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publicar Release (opcional)
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fox-${{ github.run_id }}
+          name: OrangeFox R12.0 Unofficial · sapphire (CI ${{ github.run_number }})
+          files: |
+            recovery-sapphire.img
+            OrangeFox-R12.0-Unofficial-sapphire.zip
+            SHA256SUMS.txt
