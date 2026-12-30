@@ -54,7 +54,7 @@ if [ "$1" = "$FDEVICE" -o "$FOX_BUILD_DEVICE" = "$FDEVICE" ]; then
 	export FOX_DELETE_INITD_ADDON=1
 	export FOX_USE_ZSTD_BINARY=1
 	export FOX_USE_DATE_BINARY=1
-	export FOX_USE_SPECIFIC_MAGISK_ZIP=~/Magisk/Magisk-v30.7.zip
+	export FOX_DELETE_MAGISK_ADDON=1
 	export FOX_USE_BUSYBOX_BINARY=1
 
 	export FOX_SETTINGS_ROOT_DIRECTORY=/data/recovery

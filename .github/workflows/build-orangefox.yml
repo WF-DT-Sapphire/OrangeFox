@@ -80,13 +80,6 @@ jobs:
           restore-keys: |
             ccache-fox12.1-sapphire-${{ runner.os }}-
 
-      - name: Baixar Magisk v30.7 (exigido por vendorsetup.sh)
-        run: |
-          mkdir -p "$HOME/Magisk"
-          curl -fsSL -o "$HOME/Magisk/Magisk-v30.7.zip" \
-            https://github.com/topjohnwu/Magisk/releases/download/v30.7/Magisk-v30.7.apk
-          ls -lh "$HOME/Magisk/Magisk-v30.7.zip"
-
       - name: Sincronizar fontes OrangeFox fox_12.1
         run: |
           git config --global user.name "github-actions[bot]"
@@ -180,6 +173,10 @@ jobs:
           ls -lh "$O"
           test -f "$O/recovery.img"
           test -f "$O/OrangeFox-R12.0-Unofficial-sapphire.zip"
+          if unzip -l "$O/OrangeFox-R12.0-Unofficial-sapphire.zip" | grep -qiE 'sdcard/Fox/FoxFiles/(Magisk|uninstall)\.zip'; then
+            echo "::error::Magisk ainda presente no zip"; exit 1
+          fi
+          echo "-- Sem Magisk.zip/uninstall.zip no zip (FOX_DELETE_MAGISK_ADDON=1)"
           cp "$O/recovery.img" "$GITHUB_WORKSPACE/recovery-sapphire.img"
           cp "$O/OrangeFox-R12.0-Unofficial-sapphire.zip" "$GITHUB_WORKSPACE/OrangeFox-R12.0-Unofficial-sapphire.zip"
           (cd "$GITHUB_WORKSPACE" && sha256sum recovery-sapphire.img OrangeFox-R12.0-Unofficial-sapphire.zip > SHA256SUMS.txt)
