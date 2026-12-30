@@ -77,9 +77,6 @@ Unofficial community build for the Xiaomi Redmi Note 13 4G (`sapphire` /
 - **IseaMan (`iseaprojects`)** — sapphire port, dedicated
   `device/xiaomi/sapphire` tree, module-less recovery architecture, 6.18 stage1
   manifest, testing, documentation, builds and maintenance.
-- **AI agents** — Claude (Anthropic) for the module-less community design review;
-  OpenCode AI agents for engineering assistance, debugging, QEMU validation,
-  manifest generation, packaging and documentation.
 - **Angel (`Angelpro09xd`)** — FirstKernel-4-Sapphire 6.18 kernel, AnyKernel3
   ZIP and technical help.
 - **Allenbv ([Filarh/ofox-sapphire-perf](https://github.com/Filarh/ofox-sapphire-perf))**

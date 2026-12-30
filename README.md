@@ -105,9 +105,6 @@ Full list in [CREDITS.md](CREDITS.md).
 - **IseaMan (`iseaprojects`)** — sapphire port, dedicated device tree,
   module-less recovery integration, 6.18 manifest, testing, documentation,
   builds and maintenance.
-- **AI agents** — **Claude (Anthropic)** for the module-less community design
-  review; **OpenCode AI agents** for engineering assistance, 6.18 bootloop
-  debugging, QEMU validation, manifest generation and documentation.
 - **Angel (`Angelpro09xd`)** — [FirstKernel-4-Sapphire](https://github.com/Angelpro09xd/FirstKernel-4-Sapphire),
   sapphire 6.18 kernel, AnyKernel3 ZIP and technical help during the port.
 - **OrangeFox Recovery Project** and **TeamWin Recovery Project (TWRP)** —
