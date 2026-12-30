@@ -156,6 +156,10 @@ jobs:
           ko_count=$(find "$R" -name '*.ko' | wc -l)
           echo "-- Modulos .ko no ramdisk: $ko_count"
           [ "$ko_count" -eq 0 ] || { echo "::error::ramdisk nao e module-less"; exit 1; }
+          if [ -d "$R/lib/modules/6.18" ] || find "$R/lib/modules" -maxdepth 2 -type f -name 'modules.*' 2>/dev/null | grep -q .; then
+            echo "::error::residuo lib/modules (manifest 6.18/órfão) presente no ramdisk"; find "$R/lib/modules" -maxdepth 3 -type f 2>/dev/null || true; exit 1
+          fi
+          echo "-- Sem residuo lib/modules/6.18 no ramdisk"
           grep -q 'name="theme_style" value="Black"' "$R/twres/themes/style.xml" || { echo "::error::tema Black nao aplicado"; exit 1; }
           [ -f "$R/twres/credits.txt" ] || { echo "::error::credits.txt ausente"; exit 1; }
           TREE="$HOME/fox_12.1"
